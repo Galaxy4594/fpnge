@@ -695,24 +695,70 @@ static FORCE_INLINE MIVEC PredictVec(const unsigned char *current_buf,
                                      const unsigned char *left_buf,
                                      const unsigned char *topleft_buf,
                                      size_t offset) {
-  auto data = MMSI(load)((MIVEC *)(current_buf + offset));
+  auto data = MMSI(loadu)((MIVEC *)(current_buf + offset));
   if (predictor == 0) {
     return data;
   } else if (predictor == 1) {
     auto pred = MMSI(loadu)((MIVEC *)(left_buf + offset));
     return MM(sub_epi8)(data, pred);
   } else if (predictor == 2) {
-    auto pred = MMSI(load)((MIVEC *)(top_buf + offset));
+    auto pred = MMSI(loadu)((MIVEC *)(top_buf + offset));
     return MM(sub_epi8)(data, pred);
   } else if (predictor == 3) {
     auto left = MMSI(loadu)((MIVEC *)(left_buf + offset));
-    auto top = MMSI(load)((MIVEC *)(top_buf + offset));
+    auto top = MMSI(loadu)((MIVEC *)(top_buf + offset));
     auto pred = MM(sub_epi8)(MM(add_epi8)(top, left), MM(avg_epu8)(top, left));
     return MM(sub_epi8)(data, pred);
   } else {
     auto left = MMSI(loadu)((MIVEC *)(left_buf + offset));
-    auto top = MMSI(load)((MIVEC *)(top_buf + offset));
+    auto top = MMSI(loadu)((MIVEC *)(top_buf + offset));
     auto c = MMSI(loadu)((MIVEC *)(topleft_buf + offset));
+
+    auto a = MM(min_epu8)(left, top);
+    auto b = MM(max_epu8)(left, top);
+
+    auto pa = MM(subs_epu8)(b, c);
+    auto pb = MM(subs_epu8)(c, a);
+
+    auto min_pab = MM(min_epu8)(pa, pb);
+    auto pc = MM(sub_epi8)(MM(max_epu8)(pa, pb), min_pab);
+
+    auto min_pabc = MM(min_epu8)(min_pab, pc);
+    auto use_a = MM(cmpeq_epi8)(min_pabc, pa);
+    auto use_b = MM(cmpeq_epi8)(min_pabc, pb);
+
+    auto pred = MM(blendv_epi8)(MM(blendv_epi8)(c, b, use_b), a, use_a);
+    return MM(sub_epi8)(data, pred);
+  }
+}
+
+static FORCE_INLINE MIVEC ShiftLeftBytes(MIVEC v, size_t bpp) {
+  alignas(SIMD_WIDTH) unsigned char tmp[SIMD_WIDTH * 2];
+  MMSI(store)((MIVEC *)tmp, MMSI(setzero)());
+  MMSI(store)((MIVEC *)(tmp + SIMD_WIDTH), v);
+  return MMSI(loadu)((MIVEC *)(tmp + SIMD_WIDTH - bpp));
+}
+
+template <size_t predictor>
+static FORCE_INLINE MIVEC PredictVecRaw(const unsigned char *cur,
+                                        const unsigned char *top_row,
+                                        size_t bpp) {
+  auto data = MMSI(loadu)((MIVEC *)cur);
+  if (predictor == 0) {
+    return data;
+  } else if (predictor == 1) {
+    return MM(sub_epi8)(data, ShiftLeftBytes(data, bpp));
+  } else if (predictor == 2) {
+    return MM(sub_epi8)(data, MMSI(loadu)((MIVEC *)top_row));
+  } else if (predictor == 3) {
+    auto top = MMSI(loadu)((MIVEC *)top_row);
+    auto left = ShiftLeftBytes(data, bpp);
+    auto pred = MM(sub_epi8)(MM(add_epi8)(top, left), MM(avg_epu8)(top, left));
+    return MM(sub_epi8)(data, pred);
+  } else {
+    auto top = MMSI(loadu)((MIVEC *)top_row);
+    auto left = ShiftLeftBytes(data, bpp);
+    auto c = ShiftLeftBytes(top, bpp);
 
     auto a = MM(min_epu8)(left, top);
     auto b = MM(max_epu8)(left, top);
@@ -746,9 +792,21 @@ static void
 ProcessRow(size_t bytes_per_line, const unsigned char *current_row_buf,
            const unsigned char *top_buf, const unsigned char *left_buf,
            const unsigned char *topleft_buf, CB &&cb, CB_ADL &&cb_adl,
-           CB_RLE &&cb_rle) {
+           CB_RLE &&cb_rle, size_t raw_bpp = 0) {
   size_t run = 0;
   size_t i = 0;
+  if (raw_bpp != 0 && SIMD_WIDTH <= bytes_per_line) {
+    auto pdata = PredictVecRaw<predictor>(current_row_buf, top_buf, raw_bpp);
+    unsigned pdatais0 =
+        MM(movemask_epi8)(MM(cmpeq_epi8)(pdata, MMSI(setzero)()));
+    if (pdatais0 == SIMD_MASK) {
+      run += SIMD_WIDTH;
+    } else {
+      cb(pdata, SIMD_WIDTH);
+      cb_adl(pdata, SIMD_WIDTH, 0);
+    }
+    i = SIMD_WIDTH;
+  }
   for (; i + SIMD_WIDTH <= bytes_per_line; i += SIMD_WIDTH) {
     auto pdata = PredictVec<predictor>(current_row_buf, top_buf, left_buf,
                                        topleft_buf, i);
@@ -762,8 +820,8 @@ ProcessRow(size_t bytes_per_line, const unsigned char *current_row_buf,
       }
       run = 0;
       cb(pdata, SIMD_WIDTH);
+      cb_adl(pdata, SIMD_WIDTH, i);
     }
-    cb_adl(pdata, SIMD_WIDTH, i);
   }
   size_t bytes_remaining =
       bytes_per_line ^ i; // equivalent to `bytes_per_line - i`
@@ -782,8 +840,8 @@ ProcessRow(size_t bytes_per_line, const unsigned char *current_row_buf,
       }
       run = 0;
       cb(pdata, bytes_remaining);
+      cb_adl(pdata, bytes_remaining, i);
     }
-    cb_adl(pdata, bytes_remaining, i);
   }
   if (run != 0) {
     cb_rle(run);
@@ -795,23 +853,23 @@ static void
 ProcessRow(uint8_t predictor, size_t bytes_per_line,
            const unsigned char *current_row_buf, const unsigned char *top_buf,
            const unsigned char *left_buf, const unsigned char *topleft_buf,
-           CB &&cb, CB_ADL &&cb_adl, CB_RLE &&cb_rle) {
+           CB &&cb, CB_ADL &&cb_adl, CB_RLE &&cb_rle, size_t raw_bpp = 0) {
   if (predictor == 1) {
     ProcessRow<1>(bytes_per_line, current_row_buf, top_buf, left_buf,
-                  topleft_buf, cb, cb_adl, cb_rle);
+                  topleft_buf, cb, cb_adl, cb_rle, raw_bpp);
   } else if (predictor == 2) {
     ProcessRow<2>(bytes_per_line, current_row_buf, top_buf, left_buf,
-                  topleft_buf, cb, cb_adl, cb_rle);
+                  topleft_buf, cb, cb_adl, cb_rle, raw_bpp);
   } else if (predictor == 3) {
     ProcessRow<3>(bytes_per_line, current_row_buf, top_buf, left_buf,
-                  topleft_buf, cb, cb_adl, cb_rle);
+                  topleft_buf, cb, cb_adl, cb_rle, raw_bpp);
   } else if (predictor == 4) {
     ProcessRow<4>(bytes_per_line, current_row_buf, top_buf, left_buf,
-                  topleft_buf, cb, cb_adl, cb_rle);
+                  topleft_buf, cb, cb_adl, cb_rle, raw_bpp);
   } else {
     assert(predictor == 0);
     ProcessRow<0>(bytes_per_line, current_row_buf, top_buf, left_buf,
-                  topleft_buf, cb, cb_adl, cb_rle);
+                  topleft_buf, cb, cb_adl, cb_rle, raw_bpp);
   }
 }
 
@@ -836,62 +894,6 @@ template <typename CB> static void ForAllRLESymbols(size_t length, CB &&cb) {
     if (remain) {
       cb(remain, 1);
     }
-  }
-}
-
-template <size_t pred, bool store_pred>
-static void
-TryPredictor(size_t bytes_per_line, const unsigned char *current_row_buf,
-             const unsigned char *top_buf, const unsigned char *left_buf,
-             const unsigned char *topleft_buf, unsigned char *predicted_data,
-             const HuffmanTable &table, size_t &best_cost, uint8_t &predictor) {
-  size_t cost_rle = 0;
-  MIVEC cost_direct = MMSI(setzero)();
-  auto cost_chunk_cb = [&](const MIVEC bytes,
-                           const size_t bytes_in_vec) FORCE_INLINE_LAMBDA {
-    auto data_for_lut = MMSI(and)(MM(set1_epi8)(0xF), bytes);
-    // get a mask of `bytes` that are between -16 and 15 inclusive
-    // (`-16 <= bytes <= 15` is equivalent to `bytes + 112 > 95`)
-    auto use_lowhi = MM(cmpgt_epi8)(MM(add_epi8)(bytes, MM(set1_epi8)(112)),
-                                    MM(set1_epi8)(95));
-
-    auto nbits_low16 = MM(shuffle_epi8)(
-        BCAST128(_mm_load_si128((__m128i *)table.first16_nbits)), data_for_lut);
-    auto nbits_hi16 = MM(shuffle_epi8)(
-        BCAST128(_mm_load_si128((__m128i *)table.last16_nbits)), data_for_lut);
-
-    auto nbits = MM(blendv_epi8)(nbits_low16, nbits_hi16, bytes);
-    nbits = MM(blendv_epi8)(MM(set1_epi8)(table.mid_nbits), nbits, use_lowhi);
-
-    auto nbits_discard =
-        MMSI(and)(nbits, MMSI(loadu)((MIVEC *)(kMaskVec - bytes_in_vec)));
-
-    cost_direct =
-        MM(add_epi32)(cost_direct, MM(sad_epu8)(nbits, nbits_discard));
-  };
-  auto rle_cost_cb = [&](size_t run) {
-    cost_rle += table.first16_nbits[0];
-    ForAllRLESymbols(run, [&](size_t len, size_t count) {
-      cost_rle += (table.dist_nbits + table.lz77_length_nbits[len]) * count;
-    });
-  };
-  if (store_pred) {
-    ProcessRow<pred>(
-        bytes_per_line, current_row_buf, top_buf, left_buf, topleft_buf,
-        cost_chunk_cb,
-        [=](const MIVEC pdata, size_t, size_t i) {
-          MMSI(store)((MIVEC *)(predicted_data + i), pdata);
-        },
-        rle_cost_cb);
-  } else {
-    ProcessRow<pred>(
-        bytes_per_line, current_row_buf, top_buf, left_buf, topleft_buf,
-        cost_chunk_cb, [](const MIVEC, size_t, size_t) {}, rle_cost_cb);
-  }
-  size_t cost = cost_rle + hadd(cost_direct);
-  if (cost < best_cost) {
-    best_cost = cost;
-    predictor = pred;
   }
 }
 
@@ -1138,12 +1140,6 @@ static FORCE_INLINE void WriteBitsShort(MIVEC nbits, MIVEC bits,
 }
 
 static FORCE_INLINE void AddApproxCost(MIVEC &total, MIVEC pdata,
-                                       MIVEC bit_costs) {
-  auto approx_sym = MM(min_epu8)(MM(abs_epi8)(pdata), MM(set1_epi8)(15));
-  auto cost = MM(shuffle_epi8)(bit_costs, approx_sym);
-  total = MM(add_epi64)(total, MM(sad_epu8)(cost, MMSI(setzero)()));
-}
-static FORCE_INLINE void AddApproxCost(MIVEC &total, MIVEC pdata,
                                        MIVEC bit_costs, MIVEC maskv) {
   auto approx_sym = MM(min_epu8)(MM(abs_epi8)(pdata), MM(set1_epi8)(15));
   auto cost = MM(shuffle_epi8)(bit_costs, approx_sym);
@@ -1155,36 +1151,83 @@ static uint8_t
 SelectPredictor(size_t bytes_per_line, const unsigned char *current_row_buf,
                 const unsigned char *top_buf, const unsigned char *left_buf,
                 const unsigned char *topleft_buf, unsigned char *paeth_data,
-                const HuffmanTable &table, const struct FPNGEOptions *options) {
+                const HuffmanTable &table, const struct FPNGEOptions *options,
+                size_t raw_bpp = 0) {
   if (options->predictor <= 4) {
     return options->predictor;
   }
+  const auto vzero = MMSI(setzero)();
   if (options->predictor == FPNGE_PREDICTOR_APPROX) {
-    auto bit_costs = BCAST128(_mm_load_si128((__m128i *)(table.approx_nbits)));
+    const auto bit_costs =
+        BCAST128(_mm_load_si128((__m128i *)(table.approx_nbits)));
+    const auto v15 = MM(set1_epi8)(15);
     size_t i = 0;
-    auto cost1 = MMSI(setzero)();
-    auto cost2 = MMSI(setzero)();
-    auto cost3 = MMSI(setzero)();
-    auto cost4 = MMSI(setzero)();
+    auto cost1 = vzero;
+    auto cost2 = vzero;
+    auto cost3 = vzero;
+    auto cost4 = vzero;
     MIVEC pdata;
 
-    for (; i + SIMD_WIDTH <= bytes_per_line; i += SIMD_WIDTH) {
-      pdata =
-          PredictVec<1>(current_row_buf, top_buf, left_buf, topleft_buf, i);
-      AddApproxCost(cost1, pdata, bit_costs);
+    if (raw_bpp != 0 && SIMD_WIDTH <= bytes_per_line) {
+      pdata = PredictVecRaw<1>(current_row_buf, top_buf, raw_bpp);
+      cost1 = MM(sad_epu8)(
+          MM(shuffle_epi8)(bit_costs, MM(min_epu8)(MM(abs_epi8)(pdata), v15)),
+          vzero);
+      pdata = PredictVecRaw<2>(current_row_buf, top_buf, raw_bpp);
+      cost2 = MM(sad_epu8)(
+          MM(shuffle_epi8)(bit_costs, MM(min_epu8)(MM(abs_epi8)(pdata), v15)),
+          vzero);
+      pdata = PredictVecRaw<3>(current_row_buf, top_buf, raw_bpp);
+      cost3 = MM(sad_epu8)(
+          MM(shuffle_epi8)(bit_costs, MM(min_epu8)(MM(abs_epi8)(pdata), v15)),
+          vzero);
+      pdata = PredictVecRaw<4>(current_row_buf, top_buf, raw_bpp);
+      cost4 = MM(sad_epu8)(
+          MM(shuffle_epi8)(bit_costs, MM(min_epu8)(MM(abs_epi8)(pdata), v15)),
+          vzero);
+      MMSI(store)((MIVEC *)paeth_data, pdata);
+      i = SIMD_WIDTH;
+    }
 
-      pdata =
-          PredictVec<2>(current_row_buf, top_buf, left_buf, topleft_buf, i);
-      AddApproxCost(cost2, pdata, bit_costs);
+    // Accumulate 8-bit costs (each <= 15) across up to 16 vectors (max 240 <=
+    // 255) using add_epi8, flushing with sad_epu8 once per 16 vectors.
+    const size_t full_end = bytes_per_line & ~(size_t(SIMD_WIDTH) - 1);
+    while (i < full_end) {
+      auto acc1 = vzero;
+      auto acc2 = vzero;
+      auto acc3 = vzero;
+      auto acc4 = vzero;
+      size_t blk_end = std::min(full_end, i + 16 * SIMD_WIDTH);
+      for (; i < blk_end; i += SIMD_WIDTH) {
+        pdata =
+            PredictVec<1>(current_row_buf, top_buf, left_buf, topleft_buf, i);
+        acc1 = MM(add_epi8)(
+            acc1, MM(shuffle_epi8)(bit_costs,
+                                   MM(min_epu8)(MM(abs_epi8)(pdata), v15)));
 
-      pdata =
-          PredictVec<3>(current_row_buf, top_buf, left_buf, topleft_buf, i);
-      AddApproxCost(cost3, pdata, bit_costs);
+        pdata =
+            PredictVec<2>(current_row_buf, top_buf, left_buf, topleft_buf, i);
+        acc2 = MM(add_epi8)(
+            acc2, MM(shuffle_epi8)(bit_costs,
+                                   MM(min_epu8)(MM(abs_epi8)(pdata), v15)));
 
-      pdata =
-          PredictVec<4>(current_row_buf, top_buf, left_buf, topleft_buf, i);
-      AddApproxCost(cost4, pdata, bit_costs);
-      MMSI(store)((MIVEC *)(paeth_data + i), pdata);
+        pdata =
+            PredictVec<3>(current_row_buf, top_buf, left_buf, topleft_buf, i);
+        acc3 = MM(add_epi8)(
+            acc3, MM(shuffle_epi8)(bit_costs,
+                                   MM(min_epu8)(MM(abs_epi8)(pdata), v15)));
+
+        pdata =
+            PredictVec<4>(current_row_buf, top_buf, left_buf, topleft_buf, i);
+        acc4 = MM(add_epi8)(
+            acc4, MM(shuffle_epi8)(bit_costs,
+                                   MM(min_epu8)(MM(abs_epi8)(pdata), v15)));
+        MMSI(store)((MIVEC *)(paeth_data + i), pdata);
+      }
+      cost1 = MM(add_epi64)(cost1, MM(sad_epu8)(acc1, vzero));
+      cost2 = MM(add_epi64)(cost2, MM(sad_epu8)(acc2, vzero));
+      cost3 = MM(add_epi64)(cost3, MM(sad_epu8)(acc3, vzero));
+      cost4 = MM(add_epi64)(cost4, MM(sad_epu8)(acc4, vzero));
     }
 
     size_t bytes_remaining =
@@ -1226,20 +1269,121 @@ SelectPredictor(size_t bytes_per_line, const unsigned char *current_row_buf,
   }
 
   assert(options->predictor == FPNGE_PREDICTOR_BEST);
-  uint8_t predictor;
-  size_t best_cost = ~0U;
-  TryPredictor<1, /*store_pred=*/false>(bytes_per_line, current_row_buf,
-                                        top_buf, left_buf, topleft_buf, nullptr,
-                                        table, best_cost, predictor);
-  TryPredictor<2, /*store_pred=*/false>(bytes_per_line, current_row_buf,
-                                        top_buf, left_buf, topleft_buf, nullptr,
-                                        table, best_cost, predictor);
-  TryPredictor<3, /*store_pred=*/false>(bytes_per_line, current_row_buf,
-                                        top_buf, left_buf, topleft_buf, nullptr,
-                                        table, best_cost, predictor);
-  TryPredictor<4, /*store_pred=*/true>(bytes_per_line, current_row_buf, top_buf,
-                                       left_buf, topleft_buf, paeth_data, table,
-                                       best_cost, predictor);
+  const auto v_low16 = BCAST128(_mm_load_si128((__m128i *)table.first16_nbits));
+  const auto v_hi16 = BCAST128(_mm_load_si128((__m128i *)table.last16_nbits));
+  const auto v_mid = MM(set1_epi8)(table.mid_nbits);
+  const auto v_0f = MM(set1_epi8)(0xF);
+  const auto v_112 = MM(set1_epi8)(112);
+  const auto v_95 = MM(set1_epi8)(95);
+
+  size_t run1 = 0, run2 = 0, run3 = 0, run4 = 0;
+  size_t rle1 = 0, rle2 = 0, rle3 = 0, rle4 = 0;
+  MIVEC c1 = vzero, c2 = vzero, c3 = vzero, c4 = vzero;
+
+  auto flush_rle = [&](size_t &run, size_t &cost_rle) FORCE_INLINE_LAMBDA {
+    cost_rle += table.first16_nbits[0];
+    ForAllRLESymbols(run, [&](size_t len, size_t count) {
+      cost_rle += (table.dist_nbits + table.lz77_length_nbits[len]) * count;
+    });
+    run = 0;
+  };
+
+  auto add_full_cost = [&](const MIVEC bytes, MIVEC &cost_direct, size_t &run,
+                           size_t &cost_rle) FORCE_INLINE_LAMBDA {
+    unsigned pdatais0 = MM(movemask_epi8)(MM(cmpeq_epi8)(bytes, vzero));
+    if (pdatais0 == SIMD_MASK) {
+      run += SIMD_WIDTH;
+      return;
+    }
+    if (run != 0) flush_rle(run, cost_rle);
+    auto data_for_lut = MMSI(and)(v_0f, bytes);
+    auto use_lowhi = MM(cmpgt_epi8)(MM(add_epi8)(bytes, v_112), v_95);
+    auto nbits = MM(blendv_epi8)(MM(shuffle_epi8)(v_low16, data_for_lut),
+                                 MM(shuffle_epi8)(v_hi16, data_for_lut), bytes);
+    nbits = MM(blendv_epi8)(v_mid, nbits, use_lowhi);
+    cost_direct = MM(add_epi32)(cost_direct, MM(sad_epu8)(nbits, vzero));
+  };
+
+  auto add_tail_cost = [&](const MIVEC bytes, size_t bytes_rem, unsigned mask,
+                           const MIVEC maskv, MIVEC &cost_direct, size_t &run,
+                           size_t &cost_rle) FORCE_INLINE_LAMBDA {
+    unsigned pdatais0 = MM(movemask_epi8)(MM(cmpeq_epi8)(bytes, vzero));
+    if ((pdatais0 & mask) == mask && run + bytes_rem >= 16) {
+      run += bytes_rem;
+      return;
+    }
+    if (run != 0) flush_rle(run, cost_rle);
+    auto data_for_lut = MMSI(and)(v_0f, bytes);
+    auto use_lowhi = MM(cmpgt_epi8)(MM(add_epi8)(bytes, v_112), v_95);
+    auto nbits = MM(blendv_epi8)(MM(shuffle_epi8)(v_low16, data_for_lut),
+                                 MM(shuffle_epi8)(v_hi16, data_for_lut), bytes);
+    nbits = MM(blendv_epi8)(v_mid, nbits, use_lowhi);
+    auto nbits_discard = MMSI(and)(nbits, maskv);
+    cost_direct = MM(add_epi32)(cost_direct, MM(sad_epu8)(nbits, nbits_discard));
+  };
+
+  size_t i = 0;
+  if (raw_bpp != 0 && SIMD_WIDTH <= bytes_per_line) {
+    add_full_cost(PredictVecRaw<1>(current_row_buf, top_buf, raw_bpp), c1, run1,
+                  rle1);
+    add_full_cost(PredictVecRaw<2>(current_row_buf, top_buf, raw_bpp), c2, run2,
+                  rle2);
+    add_full_cost(PredictVecRaw<3>(current_row_buf, top_buf, raw_bpp), c3, run3,
+                  rle3);
+    auto p4 = PredictVecRaw<4>(current_row_buf, top_buf, raw_bpp);
+    MMSI(store)((MIVEC *)paeth_data, p4);
+    add_full_cost(p4, c4, run4, rle4);
+    i = SIMD_WIDTH;
+  }
+  for (; i + SIMD_WIDTH <= bytes_per_line; i += SIMD_WIDTH) {
+    add_full_cost(
+        PredictVec<1>(current_row_buf, top_buf, left_buf, topleft_buf, i), c1,
+        run1, rle1);
+    add_full_cost(
+        PredictVec<2>(current_row_buf, top_buf, left_buf, topleft_buf, i), c2,
+        run2, rle2);
+    add_full_cost(
+        PredictVec<3>(current_row_buf, top_buf, left_buf, topleft_buf, i), c3,
+        run3, rle3);
+    auto p4 =
+        PredictVec<4>(current_row_buf, top_buf, left_buf, topleft_buf, i);
+    MMSI(store)((MIVEC *)(paeth_data + i), p4);
+    add_full_cost(p4, c4, run4, rle4);
+  }
+  size_t bytes_rem = bytes_per_line ^ i;
+  if (bytes_rem) {
+    unsigned mask = (1U << bytes_rem) - 1U;
+    auto maskv = MMSI(loadu)((MIVEC *)(kMaskVec - bytes_rem));
+    add_tail_cost(
+        PredictVec<1>(current_row_buf, top_buf, left_buf, topleft_buf, i),
+        bytes_rem, mask, maskv, c1, run1, rle1);
+    add_tail_cost(
+        PredictVec<2>(current_row_buf, top_buf, left_buf, topleft_buf, i),
+        bytes_rem, mask, maskv, c2, run2, rle2);
+    add_tail_cost(
+        PredictVec<3>(current_row_buf, top_buf, left_buf, topleft_buf, i),
+        bytes_rem, mask, maskv, c3, run3, rle3);
+    auto p4 =
+        PredictVec<4>(current_row_buf, top_buf, left_buf, topleft_buf, i);
+    MMSI(store)((MIVEC *)(paeth_data + i), p4);
+    add_tail_cost(p4, bytes_rem, mask, maskv, c4, run4, rle4);
+  }
+  if (run1) flush_rle(run1, rle1);
+  if (run2) flush_rle(run2, rle2);
+  if (run3) flush_rle(run3, rle3);
+  if (run4) flush_rle(run4, rle4);
+
+  uint8_t predictor = 1;
+  size_t best_cost = rle1 + hadd(c1);
+  auto upd = [&](size_t cost, uint8_t pred) {
+    if (cost < best_cost) {
+      best_cost = cost;
+      predictor = pred;
+    }
+  };
+  upd(rle2 + hadd(c2), 2);
+  upd(rle3 + hadd(c3), 3);
+  upd(rle4 + hadd(c4), 4);
   return predictor;
 }
 
@@ -1248,10 +1392,11 @@ EncodeOneRow(size_t bytes_per_line, const unsigned char *current_row_buf,
              const unsigned char *top_buf, const unsigned char *left_buf,
              const unsigned char *topleft_buf, unsigned char *paeth_data,
              const HuffmanTable &table, uint32_t &s1, uint32_t &s2,
-             BitWriter *__restrict writer, const struct FPNGEOptions *options) {
+             BitWriter *__restrict writer, const struct FPNGEOptions *options,
+             size_t raw_bpp = 0) {
   uint8_t predictor =
       SelectPredictor(bytes_per_line, current_row_buf, top_buf, left_buf,
-                      topleft_buf, paeth_data, table, options);
+                      topleft_buf, paeth_data, table, options, raw_bpp);
 
   writer->Write(table.first16_nbits[predictor], table.first16_bits[predictor]);
   UpdateAdler32(s1, s2, predictor);
@@ -1278,27 +1423,32 @@ EncodeOneRow(size_t bytes_per_line, const unsigned char *current_row_buf,
     bytes_since_flush = 0;
   };
 
-  auto encode_chunk_cb = [&](const MIVEC bytes, const size_t bytes_in_vec) {
-    auto maskv = MMSI(loadu)((MIVEC *)(kMaskVec - bytes_in_vec));
+  const auto v_f16_nb =
+      BCAST128(_mm_load_si128((__m128i *)table.first16_nbits));
+  const auto v_l16_nb =
+      BCAST128(_mm_load_si128((__m128i *)table.last16_nbits));
+  const auto v_f16_b = BCAST128(_mm_load_si128((__m128i *)table.first16_bits));
+  const auto v_l16_b = BCAST128(_mm_load_si128((__m128i *)table.last16_bits));
 
+  auto encode_chunk_cb = [&](const MIVEC bytes,
+                             const size_t bytes_in_vec) FORCE_INLINE_LAMBDA {
     auto data_for_lut = MMSI(and)(MM(set1_epi8)(0xF), bytes);
-    data_for_lut = MMSI(or)(data_for_lut, maskv);
+    MIVEC maskv;
+    if (bytes_in_vec < SIMD_WIDTH) {
+      maskv = MMSI(loadu)((MIVEC *)(kMaskVec - bytes_in_vec));
+      data_for_lut = MMSI(or)(data_for_lut, maskv);
+    }
     // get a mask of `bytes` that are between -16 and 15 inclusive
     // (`-16 <= bytes <= 15` is equivalent to `bytes + 112 > 95`)
     auto use_lowhi = MM(cmpgt_epi8)(MM(add_epi8)(bytes, MM(set1_epi8)(112)),
                                     MM(set1_epi8)(95));
 
-    auto nbits_low16 = MM(shuffle_epi8)(
-        BCAST128(_mm_load_si128((__m128i *)table.first16_nbits)), data_for_lut);
-    auto nbits_hi16 = MM(shuffle_epi8)(
-        BCAST128(_mm_load_si128((__m128i *)table.last16_nbits)), data_for_lut);
-    auto nbits = MM(blendv_epi8)(nbits_low16, nbits_hi16, bytes);
-
-    auto bits_low16 = MM(shuffle_epi8)(
-        BCAST128(_mm_load_si128((__m128i *)table.first16_bits)), data_for_lut);
-    auto bits_hi16 = MM(shuffle_epi8)(
-        BCAST128(_mm_load_si128((__m128i *)table.last16_bits)), data_for_lut);
-    auto bits_lo = MM(blendv_epi8)(bits_low16, bits_hi16, bytes);
+    auto nbits = MM(blendv_epi8)(MM(shuffle_epi8)(v_f16_nb, data_for_lut),
+                                 MM(shuffle_epi8)(v_l16_nb, data_for_lut),
+                                 bytes);
+    auto bits_lo = MM(blendv_epi8)(MM(shuffle_epi8)(v_f16_b, data_for_lut),
+                                   MM(shuffle_epi8)(v_l16_b, data_for_lut),
+                                   bytes);
 
     if (MM(movemask_epi8)(use_lowhi) ^ SIMD_MASK) {
       auto data_for_midlut =
@@ -1312,7 +1462,9 @@ EncodeOneRow(size_t bytes_per_line, const unsigned char *current_row_buf,
           BCAST128(_mm_load_si128((__m128i *)kBitReverseNibbleLookup)),
           data_for_lut);
 
-      use_lowhi = MMSI(or)(use_lowhi, maskv);
+      if (bytes_in_vec < SIMD_WIDTH) {
+        use_lowhi = MMSI(or)(use_lowhi, maskv);
+      }
       nbits = MM(blendv_epi8)(MM(set1_epi8)(table.mid_nbits), nbits, use_lowhi);
       bits_lo = MM(blendv_epi8)(bits_mid_lo, bits_lo, use_lowhi);
 
@@ -1328,7 +1480,8 @@ EncodeOneRow(size_t bytes_per_line, const unsigned char *current_row_buf,
     }
   };
 
-  auto adler_chunk_cb = [&](const MIVEC pdata, size_t bytes_in_vec, size_t) {
+  auto adler_chunk_cb = [&](const MIVEC pdata, size_t bytes_in_vec,
+                            size_t) FORCE_INLINE_LAMBDA {
     bytes_since_flush += bytes_in_vec;
     auto bytes = pdata;
 
@@ -1364,6 +1517,21 @@ EncodeOneRow(size_t bytes_per_line, const unsigned char *current_row_buf,
   };
 
   auto encode_rle_cb = [&](size_t run) {
+    if (run == SIMD_WIDTH && bytes_since_flush + SIMD_WIDTH < 5500) {
+      bytes_since_flush += SIMD_WIDTH;
+      adler_s1_sum = MM(add_epi32)(adler_s1_sum, adler_accum_s1);
+    } else if (bytes_since_flush + run < 5500 &&
+               (run & (SIMD_WIDTH - 1)) == 0) {
+      bytes_since_flush += static_cast<uint16_t>(run);
+      uint32_t k = static_cast<uint32_t>(run >> (SIMD_WIDTH == 32 ? 5 : 4));
+      adler_s1_sum = MM(add_epi32)(
+          adler_s1_sum, MM(mullo_epi32)(adler_accum_s1, MM(set1_epi32)(k)));
+    } else {
+      flush_adler();
+      s2 = static_cast<uint32_t>(
+          (s2 + static_cast<uint64_t>(run) * s1) % kAdler32Mod);
+      adler_accum_s2 = INT2VEC(s2);
+    }
     writer->Write(table.first16_nbits[0], table.first16_bits[0]);
     ForAllRLESymbols(run, [&](size_t len, size_t count) {
       uint32_t bits = (table.dist_bits << table.lz77_length_nbits[len]) |
@@ -1378,10 +1546,11 @@ EncodeOneRow(size_t bytes_per_line, const unsigned char *current_row_buf,
   if (options->predictor > 4 && predictor == 4) {
     // re-use Paeth data
     ProcessRow<0>(bytes_per_line, paeth_data, nullptr, nullptr, nullptr,
-                  encode_chunk_cb, adler_chunk_cb, encode_rle_cb);
+                  encode_chunk_cb, adler_chunk_cb, encode_rle_cb, 0);
   } else {
     ProcessRow(predictor, bytes_per_line, current_row_buf, top_buf, left_buf,
-               topleft_buf, encode_chunk_cb, adler_chunk_cb, encode_rle_cb);
+               topleft_buf, encode_chunk_cb, adler_chunk_cb, encode_rle_cb,
+               raw_bpp);
   }
 
   flush_adler();
@@ -1435,7 +1604,7 @@ CollectSymbolCounts(size_t bytes_per_line, const unsigned char *current_row_buf,
   if (options->predictor == FPNGE_PREDICTOR_APPROX) {
     // filter selection here seems to be slightly more effective when using the
     // approximate selector; more investigation is probably warranted
-    HuffmanTable dummy_table;
+    static const HuffmanTable dummy_table;
     uint8_t predictor =
         SelectPredictor(bytes_per_line, current_row_buf, top_buf, left_buf,
                         topleft_buf, paeth_data, dummy_table, options);
@@ -1678,6 +1847,7 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
   assert(options->predictor >= 0 && options->predictor <= FPNGE_PREDICTOR_BEST);
   assert(options->huffman_sample >= 0 && options->huffman_sample <= 127);
 
+
   BitWriter writer;
   writer.data = static_cast<unsigned char *>(output);
 
@@ -1736,24 +1906,41 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
   Crc32 crc;
   uint32_t s1 = 1;
   uint32_t s2 = 0;
+  const bool can_direct =
+      ((FPNGEColorChannelOrder)options->channel_order == FPNGE_ORDER_RGB ||
+       num_channels <= 2) &&
+      bytes_per_line >= SIMD_WIDTH && row_stride >= SIMD_WIDTH;
+  const size_t bpp = bytes_per_channel * num_channels;
   for (size_t y = 0; y < height; y++) {
     const unsigned char *current_row_in =
         static_cast<const unsigned char *>(data) + row_stride * y;
-    unsigned char *current_row_buf =
-        aligned_buf_ptr + (y % 2 ? bytes_per_line_buf : 0);
-    const unsigned char *top_buf =
-        aligned_buf_ptr + ((y + 1) % 2 ? bytes_per_line_buf : 0);
-    const unsigned char *left_buf =
-        current_row_buf - bytes_per_channel * num_channels;
-    const unsigned char *topleft_buf =
-        top_buf - bytes_per_channel * num_channels;
+    if (can_direct && y >= 2 && y + 1 < height) {
+      const unsigned char *prev_row_in = current_row_in - row_stride;
+      EncodeOneRow(bytes_per_line, current_row_in, prev_row_in,
+                   current_row_in - bpp, prev_row_in - bpp, aligned_pdata_ptr,
+                   huffman_table, s1, s2, &writer, options, bpp);
+    } else {
+      if (can_direct && y >= 3 && y + 1 == height) {
+        unsigned char *prev_buf =
+            aligned_buf_ptr + ((y - 1) % 2 ? bytes_per_line_buf : 0);
+        CopyRow(prev_buf, current_row_in - row_stride, num_channels,
+                bytes_per_channel,
+                (FPNGEColorChannelOrder)options->channel_order, width);
+      }
+      unsigned char *current_row_buf =
+          aligned_buf_ptr + (y % 2 ? bytes_per_line_buf : 0);
+      const unsigned char *top_buf =
+          aligned_buf_ptr + ((y + 1) % 2 ? bytes_per_line_buf : 0);
+      const unsigned char *left_buf = current_row_buf - bpp;
+      const unsigned char *topleft_buf = top_buf - bpp;
 
-    CopyRow(current_row_buf, current_row_in, num_channels, bytes_per_channel,
-            (FPNGEColorChannelOrder)options->channel_order, width);
+      CopyRow(current_row_buf, current_row_in, num_channels, bytes_per_channel,
+              (FPNGEColorChannelOrder)options->channel_order, width);
 
-    EncodeOneRow(bytes_per_line, current_row_buf, top_buf, left_buf,
-                 topleft_buf, aligned_pdata_ptr, huffman_table, s1, s2, &writer,
-                 options);
+      EncodeOneRow(bytes_per_line, current_row_buf, top_buf, left_buf,
+                   topleft_buf, aligned_pdata_ptr, huffman_table, s1, s2,
+                   &writer, options, 0);
+    }
 
     crc_pos +=
         crc.update(writer.data + crc_pos, writer.bytes_written - crc_pos);
