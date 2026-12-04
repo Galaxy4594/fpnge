@@ -1800,6 +1800,631 @@ void CopyRow(unsigned char *dst, const unsigned char *src, size_t nb_channels,
   }
 }
 
+// ==================== SIMD None-Predictor (-0) Mode ====================
+
+static FORCE_INLINE unsigned Ctz32(uint32_t v) {
+#if defined(_MSC_VER) && !defined(__clang__)
+  unsigned long idx = 0;
+  _BitScanForward(&idx, v);
+  return static_cast<unsigned>(idx);
+#else
+  return static_cast<unsigned>(__builtin_ctz(v));
+#endif
+}
+
+static FORCE_INLINE unsigned ClzSimd(uint32_t inv_mask) {
+#if FPNGE_AVX2
+#if defined(_MSC_VER) && !defined(__clang__)
+  unsigned long idx = 0;
+  _BitScanReverse(&idx, inv_mask);
+  return static_cast<unsigned>(31 - idx);
+#else
+  return static_cast<unsigned>(__builtin_clz(inv_mask));
+#endif
+#else
+  uint32_t m16 = inv_mask & 0xFFFFu;
+#if defined(_MSC_VER) && !defined(__clang__)
+  unsigned long idx = 0;
+  _BitScanReverse(&idx, m16);
+  return static_cast<unsigned>(15 - idx);
+#else
+  return static_cast<unsigned>(__builtin_clz(m16) - 16);
+#endif
+#endif
+}
+
+struct NoopDistCode {
+  uint8_t sym;
+  uint8_t extra_bits;
+  uint16_t extra_val;
+  uint32_t bits;   // 1-bit huffman code | (extra_val << 1)
+  uint8_t nbits;   // 1 + extra_bits
+};
+
+static NoopDistCode MakeNoopDist(size_t dist, uint32_t huff_bit) {
+  static constexpr uint16_t kDistBase[30] = {
+      1,    2,    3,    4,    5,    7,    9,    13,    17,    25,
+      33,   49,   65,   97,   129,  193,  257,  385,   513,   769,
+      1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
+  static constexpr uint8_t kDistExtra[30] = {
+      0, 0, 0, 0, 1, 1, 2, 2,  3,  3,  4,  4,  5,  5,  6,
+      6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
+  uint8_t sym = 0;
+  for (uint8_t s = 0; s < 30; s++) {
+    if (dist >= kDistBase[s]) sym = s;
+    else break;
+  }
+  uint16_t ev = static_cast<uint16_t>(dist - kDistBase[sym]);
+  uint8_t eb = kDistExtra[sym];
+  NoopDistCode dc;
+  dc.sym = sym;
+  dc.extra_bits = eb;
+  dc.extra_val = ev;
+  dc.bits = huff_bit | (static_cast<uint32_t>(ev) << 1);
+  dc.nbits = static_cast<uint8_t>(1 + eb);
+  return dc;
+}
+
+struct NoopHuffmanTable {
+  static constexpr int kMaxBits = 14;
+  uint16_t code[286] = {};
+  uint8_t nbits[286] = {};
+  uint32_t len_bits[259] = {};
+  uint8_t len_nbits[259] = {};
+
+  void Build(const uint64_t freqs_in[286]) {
+    struct SymFreq {
+      uint64_t freq;
+      uint16_t sym;
+    };
+    SymFreq sf[286];
+    for (uint16_t i = 0; i < 286; i++) {
+      sf[i] = {freqs_in[i] ? freqs_in[i] : 1, i};
+    }
+    std::sort(sf, sf + 286, [](const SymFreq &a, const SymFreq &b) {
+      return a.freq < b.freq || (a.freq == b.freq && a.sym < b.sym);
+    });
+
+    // Two-queue O(N) Huffman tree construction (leaves in sf[0..285]).
+    uint64_t node_freq[285];
+    uint16_t parent[571];
+    size_t l = 0, r_head = 0, r_tail = 0;
+    for (size_t k = 0; k < 285; k++) {
+      uint64_t f1, f2;
+      size_t id1, id2;
+      if (l < 286 && (r_head == r_tail || sf[l].freq <= node_freq[r_head])) {
+        f1 = sf[l].freq;
+        id1 = l++;
+      } else {
+        f1 = node_freq[r_head];
+        id1 = 286 + r_head++;
+      }
+      if (l < 286 && (r_head == r_tail || sf[l].freq <= node_freq[r_head])) {
+        f2 = sf[l].freq;
+        id2 = l++;
+      } else {
+        f2 = node_freq[r_head];
+        id2 = 286 + r_head++;
+      }
+      node_freq[r_tail] = f1 + f2;
+      parent[id1] = static_cast<uint16_t>(286 + r_tail);
+      parent[id2] = static_cast<uint16_t>(286 + r_tail);
+      r_tail++;
+    }
+    uint16_t depth[571];
+    depth[570] = 0;
+    for (int i = 569; i >= 0; i--) {
+      depth[i] = static_cast<uint16_t>(depth[parent[i]] + 1);
+    }
+
+    int bl_count[kMaxBits + 1] = {};
+    uint32_t kraft = 0;
+    for (size_t i = 0; i < 286; i++) {
+      int d = depth[i] > kMaxBits ? kMaxBits : depth[i];
+      bl_count[d]++;
+      kraft += 1u << (kMaxBits - d);
+    }
+    const uint32_t target = 1u << kMaxBits;
+    while (kraft > target) {
+      int b = kMaxBits - 1;
+      while (bl_count[b] == 0) b--;
+      bl_count[b]--;
+      bl_count[b + 1] += 2;
+      bl_count[kMaxBits]--;
+      kraft--;
+    }
+
+    // Assign shortest lengths to most frequent symbols (sf is sorted ascending).
+    size_t idx = 286;
+    for (int b = 1; b <= kMaxBits; b++) {
+      for (int c = 0; c < bl_count[b]; c++) {
+        idx--;
+        nbits[sf[idx].sym] = static_cast<uint8_t>(b);
+      }
+    }
+
+    // Canonical RFC 1951 bit-reversed codes.
+    uint16_t next_code[kMaxBits + 1] = {};
+    uint16_t cur = 0;
+    for (int b = 1; b <= kMaxBits; b++) {
+      cur = static_cast<uint16_t>((cur + bl_count[b - 1]) << 1);
+      next_code[b] = cur;
+    }
+    for (size_t i = 0; i < 286; i++) {
+      uint8_t len = nbits[i];
+      code[i] = BitReverse(len, next_code[len]++);
+    }
+
+    // Precompute combined length symbol + extra bits for lengths 3..258.
+    for (size_t j = 0; j < 29; j++) {
+      size_t sym = 257 + j;
+      size_t base = kLZ77Base[j];
+      uint8_t eb = kLZ77NBits[j];
+      size_t count = (j == 28) ? 1 : (size_t(1) << eb);
+      for (size_t k = 0; k < count; k++) {
+        size_t len = base + k;
+        len_bits[len] =
+            static_cast<uint32_t>(code[sym]) |
+            (static_cast<uint32_t>(k) << nbits[sym]);
+        len_nbits[len] = static_cast<uint8_t>(nbits[sym] + eb);
+      }
+    }
+  }
+};
+
+static void WriteNoopHuffmanCode(const NoopHuffmanTable &table,
+                                 const NoopDistCode &dist_left,
+                                 const NoopDistCode &dist_up,
+                                 bool can_use_up,
+                                 BitWriter *__restrict writer) {
+  constexpr uint8_t kCodeLengthNbits[19] = {
+      4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 0, 0, 0,
+  };
+  constexpr uint8_t kCodeLengthOrder[19] = {
+      16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+  };
+  uint8_t max_dist_sym = can_use_up ? dist_up.sym : dist_left.sym;
+  writer->Write(5, 29);           // HLIT: 286 lit/len codes
+  writer->Write(5, max_dist_sym); // HDIST: max_dist_sym + 1 dist codes
+  writer->Write(4, 15);           // HCLEN: all 19 code length codes
+  for (size_t i = 0; i < 19; i++) {
+    writer->Write(3, kCodeLengthNbits[kCodeLengthOrder[i]]);
+  }
+  for (size_t i = 0; i < 286; i++) {
+    writer->Write(4, kBitReverseNibbleLookup[table.nbits[i]]);
+  }
+  for (uint8_t d = 0; d <= max_dist_sym; d++) {
+    uint8_t l = (d == dist_left.sym || (can_use_up && d == dist_up.sym)) ? 1 : 0;
+    writer->Write(4, kBitReverseNibbleLookup[l]);
+  }
+}
+
+static FORCE_INLINE void Adler32RowZeroInit(const unsigned char *__restrict row,
+                                            size_t len, uint32_t &r1_out,
+                                            uint32_t &r2_out) {
+  uint32_t s1 = 0;
+  uint32_t s2 = 0;
+  const auto vzero = MMSI(setzero)();
+  const auto vones = MM(set1_epi16)(1);
+#if FPNGE_AVX2
+  const auto vmuls = _mm256_setr_epi8(
+      32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17,
+      16, 15, 14, 13, 12, 11, 10,  9,  8,  7,  6,  5,  4,  3,  2,  1);
+#else
+  const auto vmuls = _mm_setr_epi8(
+      16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1);
+#endif
+  size_t i = 0;
+  while (i + SIMD_WIDTH <= len) {
+    size_t blk_end = std::min(len & ~(size_t(SIMD_WIDTH) - 1), i + 5440);
+    auto vs1 = INT2VEC(s1);
+    auto vs2 = INT2VEC(s2);
+    auto vs1_sum = vzero;
+    for (; i < blk_end; i += SIMD_WIDTH) {
+      auto v = MMSI(loadu)((const MIVEC *)(row + i));
+      vs1_sum = MM(add_epi32)(vs1_sum, vs1);
+      vs1 = MM(add_epi32)(vs1, MM(sad_epu8)(v, vzero));
+      auto bm = MM(maddubs_epi16)(v, vmuls);
+      vs2 = MM(add_epi32)(vs2, MM(madd_epi16)(bm, vones));
+    }
+    vs2 = MM(add_epi32)(vs2, MM(slli_epi32)(vs1_sum, SIMD_WIDTH == 32 ? 5 : 4));
+    s1 = hadd(vs1) % kAdler32Mod;
+    s2 = hadd(vs2) % kAdler32Mod;
+  }
+  for (; i < len; i++) {
+    s1 += row[i];
+    s2 += s1;
+  }
+  r1_out = s1 % kAdler32Mod;
+  r2_out = s2 % kAdler32Mod;
+}
+
+static size_t EncodeNoopSIMD(size_t bytes_per_channel, size_t num_channels,
+                             const void *data, size_t width, size_t row_stride,
+                             size_t height, void *output,
+                             const struct FPNGEOptions *options) {
+  const size_t bpp = bytes_per_channel * num_channels;
+  const size_t bytes_per_line = bpp * width;
+  const bool need_swap =
+      ((FPNGEColorChannelOrder)options->channel_order == FPNGE_ORDER_BGR &&
+       num_channels > 2);
+  const bool can_use_up = (height > 1 && bytes_per_line + 1 <= 32768);
+  const size_t dist_up_val = bytes_per_line + 1;
+  const NoopDistCode dist_left = MakeNoopDist(bpp, 0);
+  const NoopDistCode dist_up =
+      can_use_up ? MakeNoopDist(dist_up_val, 1) : dist_left;
+  // Minimum trailing match length worth starting an LZ77 run.
+  const size_t min_up_tail = (dist_up.nbits <= 6) ? 3 : 4;
+
+  std::vector<unsigned char> swap_buf;
+  if (need_swap) {
+    swap_buf.resize(bytes_per_line * 2 + SIMD_WIDTH);
+  }
+  auto get_row = [&](size_t y, size_t slot) -> const unsigned char * {
+    const unsigned char *in_row =
+        static_cast<const unsigned char *>(data) + row_stride * y;
+    if (!need_swap) return in_row;
+    unsigned char *dst = swap_buf.data() + slot * bytes_per_line;
+    CopyRow(dst, in_row, num_channels, bytes_per_channel,
+            (FPNGEColorChannelOrder)options->channel_order, width);
+    return dst;
+  };
+
+  // Helper to scan a row for dual-distance RLE matches + literal spans.
+  auto count_run_syms = [](size_t run, uint64_t counts[286]) {
+    while (run >= 261) {
+      counts[285]++;
+      run -= 258;
+    }
+    if (run > 258) {
+      counts[284]++; // 256 or 257
+      counts[257]++; // 3
+    } else if (run >= 3) {
+      for (size_t j = 28;; j--) {
+        if (run >= kLZ77Base[j]) {
+          counts[257 + j]++;
+          break;
+        }
+        if (j == 0) break;
+      }
+    }
+  };
+
+  // Pass 1: Sample up to 64 evenly-spaced rows to build unrestricted Huffman.
+  uint64_t counts[286];
+  for (size_t i = 0; i < 286; i++) counts[i] = 1;
+  if (height > 0) {
+    size_t step = std::max<size_t>(1, height / 64);
+    for (size_t y = 0; y < height; y += step) {
+      const unsigned char *row = get_row(y, 0);
+      const unsigned char *prev = (y > 0 && can_use_up) ? get_row(y - 1, 1) : nullptr;
+      counts[0]++; // filter byte
+      size_t up_run = 0;
+      size_t left_run = 0;
+      size_t i = 0;
+      const size_t full_end = bytes_per_line & ~(size_t(SIMD_WIDTH) - 1);
+      for (; i < full_end; i += SIMD_WIDTH) {
+        auto v = MMSI(loadu)((const MIVEC *)(row + i));
+        uint32_t eq_up = 0;
+        if (prev) {
+          eq_up = static_cast<uint32_t>(
+              MM(movemask_epi8)(MM(cmpeq_epi8)(v, MMSI(loadu)((const MIVEC *)(prev + i)))));
+          if (eq_up == SIMD_MASK) {
+            if (left_run) { count_run_syms(left_run, counts); left_run = 0; }
+            up_run += SIMD_WIDTH;
+            continue;
+          }
+        }
+        uint32_t eq_left = 0;
+        if (i >= bpp) {
+          eq_left = static_cast<uint32_t>(
+              MM(movemask_epi8)(MM(cmpeq_epi8)(v, MMSI(loadu)((const MIVEC *)(row + i - bpp)))));
+          if (eq_left == SIMD_MASK) {
+            if (up_run) { count_run_syms(up_run, counts); up_run = 0; }
+            left_run += SIMD_WIDTH;
+            continue;
+          }
+        }
+        size_t start = 0;
+        if (up_run) {
+          size_t lead = (eq_up & 1u) ? Ctz32((~eq_up) & SIMD_MASK) : 0;
+          count_run_syms(up_run + lead, counts);
+          up_run = 0;
+          start = lead;
+        } else if (left_run) {
+          size_t lead = (i >= bpp && (eq_left & 1u)) ? Ctz32((~eq_left) & SIMD_MASK) : 0;
+          count_run_syms(left_run + lead, counts);
+          left_run = 0;
+          start = lead;
+        }
+        size_t avail = SIMD_WIDTH - start;
+        size_t t_up = prev ? std::min<size_t>(avail, ClzSimd(~eq_up)) : 0;
+        size_t t_left = (i >= bpp) ? std::min<size_t>(avail, ClzSimd(~eq_left)) : 0;
+        size_t lit_end = SIMD_WIDTH;
+        if (t_up >= min_up_tail && t_up >= t_left) {
+          lit_end = SIMD_WIDTH - t_up;
+          up_run = t_up;
+        } else if (t_left >= 3) {
+          lit_end = SIMD_WIDTH - t_left;
+          left_run = t_left;
+        }
+        for (size_t k = start; k < lit_end; k++) {
+          counts[row[i + k]]++;
+        }
+      }
+      if (up_run) { count_run_syms(up_run, counts); up_run = 0; }
+      if (left_run) { count_run_syms(left_run, counts); left_run = 0; }
+      for (; i < bytes_per_line; i++) counts[row[i]]++;
+    }
+  }
+
+  NoopHuffmanTable table;
+  table.Build(counts);
+
+  BitWriter writer;
+  writer.data = static_cast<unsigned char *>(output);
+
+  WriteHeader(width, height, bytes_per_channel, num_channels,
+              options->cicp_colorspace, options->additional_chunks,
+              options->num_additional_chunks, &writer);
+
+  assert(writer.bits_in_buffer == 0);
+  size_t chunk_length_pos = writer.bytes_written;
+  writer.bytes_written += 4;
+  size_t crc_pos = writer.bytes_written;
+  writer.Write(32, 0x54414449); // IDAT
+  // Standard 32 KiB window zlib header (CMF=0x78, FLG=0x01; 0x7801 % 31 == 0)
+  writer.Write(8, 0x78);
+  writer.Write(8, 0x01);
+
+  // Single dynamic Huffman block
+  writer.Write(3, 0b101);
+  WriteNoopHuffmanCode(table, dist_left, dist_up, can_use_up, &writer);
+
+  // Pull BitWriter state into local registers for branchless 64-bit flushing.
+  unsigned char *__restrict dst = writer.data + writer.bytes_written;
+  uint64_t bitbuf = writer.buffer;
+  size_t bitcnt = writer.bits_in_buffer;
+  // Normalize so bitcnt is in [0..7]
+  {
+    memcpy(dst, &bitbuf, 8);
+    dst += (bitcnt >> 3);
+    bitbuf >>= (bitcnt & ~size_t(7));
+    bitcnt &= 7;
+  }
+
+  const uint16_t *__restrict code_tbl = table.code;
+  const uint8_t *__restrict nbits_tbl = table.nbits;
+  const uint32_t *__restrict len_bits_tbl = table.len_bits;
+  const uint8_t *__restrict len_nbits_tbl = table.len_nbits;
+
+  auto flush_bytes = [&]() FORCE_INLINE_LAMBDA {
+    memcpy(dst, &bitbuf, 8);
+    dst += (bitcnt >> 3);
+    bitbuf >>= (bitcnt & ~size_t(7));
+    bitcnt &= 7;
+  };
+
+  auto emit_lit1 = [&](uint8_t sym) FORCE_INLINE_LAMBDA {
+    bitbuf |= static_cast<uint64_t>(code_tbl[sym]) << bitcnt;
+    bitcnt += nbits_tbl[sym];
+    flush_bytes();
+  };
+
+  // Branchless 4-byte literal emitter: bitcnt <= 7 + 4*14 = 63 < 64 always!
+  auto emit_lits = [&](const unsigned char *__restrict p, size_t n) FORCE_INLINE_LAMBDA {
+    size_t k = 0;
+    for (; k + 4 <= n; k += 4) {
+      uint32_t n0 = nbits_tbl[p[k]];
+      uint32_t n1 = nbits_tbl[p[k + 1]];
+      uint32_t n2 = nbits_tbl[p[k + 2]];
+      uint32_t n3 = nbits_tbl[p[k + 3]];
+      size_t s0 = bitcnt;
+      size_t s1 = s0 + n0;
+      size_t s2 = s1 + n1;
+      size_t s3 = s2 + n2;
+      bitbuf |= (static_cast<uint64_t>(code_tbl[p[k]]) << s0) |
+                (static_cast<uint64_t>(code_tbl[p[k + 1]]) << s1) |
+                (static_cast<uint64_t>(code_tbl[p[k + 2]]) << s2) |
+                (static_cast<uint64_t>(code_tbl[p[k + 3]]) << s3);
+      bitcnt = s3 + n3;
+      flush_bytes();
+    }
+    for (; k < n; k++) {
+      bitbuf |= static_cast<uint64_t>(code_tbl[p[k]]) << bitcnt;
+      bitcnt += nbits_tbl[p[k]];
+    }
+    flush_bytes();
+  };
+
+  auto emit_match = [&](size_t len, const NoopDistCode &dc) FORCE_INLINE_LAMBDA {
+    uint64_t m = static_cast<uint64_t>(len_bits_tbl[len]) |
+                 (static_cast<uint64_t>(dc.bits) << len_nbits_tbl[len]);
+    bitbuf |= m << bitcnt;
+    bitcnt += static_cast<size_t>(len_nbits_tbl[len]) + dc.nbits;
+    flush_bytes();
+  };
+
+  auto flush_run = [&](size_t &run, const NoopDistCode &dc) FORCE_INLINE_LAMBDA {
+    // Emit max-258 chunks while keeping remainder >= 3.
+    uint64_t m258 = static_cast<uint64_t>(len_bits_tbl[258]) |
+                    (static_cast<uint64_t>(dc.bits) << len_nbits_tbl[258]);
+    size_t n258 = static_cast<size_t>(len_nbits_tbl[258]) + dc.nbits;
+    while (run >= 261) {
+      bitbuf |= m258 << bitcnt;
+      bitcnt += n258;
+      flush_bytes();
+      run -= 258;
+    }
+    if (run > 258) {
+      emit_match(run - 3, dc);
+      emit_match(3, dc);
+    } else if (run >= 3) {
+      emit_match(run, dc);
+    }
+    run = 0;
+  };
+
+  Crc32 crc;
+  uint32_t s1 = 1;
+  uint32_t s2 = 0;
+  uint32_t prev_r1 = 0;
+  uint32_t prev_r2 = 0;
+  size_t up_run = 0;
+
+  const size_t full_end = bytes_per_line & ~(size_t(SIMD_WIDTH) - 1);
+
+  for (size_t y = 0; y < height; y++) {
+    const unsigned char *row = get_row(y, y & 1);
+    const unsigned char *prev =
+        (y > 0 && can_use_up)
+            ? (need_swap ? (swap_buf.data() + ((y - 1) & 1) * bytes_per_line)
+                         : (row - row_stride))
+            : nullptr;
+
+    // Filter byte 0x00 at start of row.
+    if (prev && up_run > 0) {
+      up_run += 1;
+    } else {
+      emit_lit1(0);
+    }
+
+    size_t left_run = 0;
+    bool all_up = (prev != nullptr);
+    size_t i = 0;
+
+    for (; i < full_end; i += SIMD_WIDTH) {
+      auto v = MMSI(loadu)((const MIVEC *)(row + i));
+      uint32_t eq_up = 0;
+      if (prev) {
+        eq_up = static_cast<uint32_t>(
+            MM(movemask_epi8)(MM(cmpeq_epi8)(v, MMSI(loadu)((const MIVEC *)(prev + i)))));
+        if (eq_up == SIMD_MASK) {
+          if (left_run) flush_run(left_run, dist_left);
+          up_run += SIMD_WIDTH;
+          continue;
+        }
+        all_up = false;
+      }
+      uint32_t eq_left = 0;
+      if (i >= bpp) {
+        eq_left = static_cast<uint32_t>(
+            MM(movemask_epi8)(MM(cmpeq_epi8)(v, MMSI(loadu)((const MIVEC *)(row + i - bpp)))));
+        if (eq_left == SIMD_MASK) {
+          if (up_run) flush_run(up_run, dist_up);
+          left_run += SIMD_WIDTH;
+          continue;
+        }
+      }
+
+      size_t start = 0;
+      if (up_run) {
+        size_t lead = (eq_up & 1u) ? Ctz32((~eq_up) & SIMD_MASK) : 0;
+        up_run += lead;
+        flush_run(up_run, dist_up);
+        start = lead;
+      } else if (left_run) {
+        size_t lead = (i >= bpp && (eq_left & 1u)) ? Ctz32((~eq_left) & SIMD_MASK) : 0;
+        left_run += lead;
+        flush_run(left_run, dist_left);
+        start = lead;
+      }
+
+      size_t avail = SIMD_WIDTH - start;
+      size_t t_up = prev ? std::min<size_t>(avail, ClzSimd(~eq_up)) : 0;
+      size_t t_left = (i >= bpp) ? std::min<size_t>(avail, ClzSimd(~eq_left)) : 0;
+      size_t lit_end = SIMD_WIDTH;
+      if (t_up >= min_up_tail && t_up >= t_left) {
+        lit_end = SIMD_WIDTH - t_up;
+        up_run = t_up;
+      } else if (t_left >= 3) {
+        lit_end = SIMD_WIDTH - t_left;
+        left_run = t_left;
+      }
+      if (lit_end > start) {
+        emit_lits(row + i + start, lit_end - start);
+      }
+    }
+
+    // Scalar tail of row (bytes_per_line % SIMD_WIDTH)
+    if (i < bytes_per_line) {
+      if (up_run && prev) {
+        while (i < bytes_per_line && row[i] == prev[i]) {
+          up_run++;
+          i++;
+        }
+        if (i < bytes_per_line) {
+          all_up = false;
+          flush_run(up_run, dist_up);
+        }
+      } else if (left_run) {
+        while (i < bytes_per_line && i >= bpp && row[i] == row[i - bpp]) {
+          left_run++;
+          i++;
+        }
+        flush_run(left_run, dist_left);
+      }
+      if (i < bytes_per_line) {
+        if (prev && memcmp(row + i, prev + i, bytes_per_line - i) != 0) {
+          all_up = false;
+        }
+        emit_lits(row + i, bytes_per_line - i);
+      }
+    }
+    if (left_run) flush_run(left_run, dist_left);
+
+    // O(1) Adler32 when entire row matched prev, else vectorized AVX2/SSE Adler32.
+    uint32_t r1, r2;
+    if (all_up) {
+      r1 = prev_r1;
+      r2 = prev_r2;
+    } else {
+      Adler32RowZeroInit(row, bytes_per_line, r1, r2);
+      prev_r1 = r1;
+      prev_r2 = r2;
+    }
+    s2 = static_cast<uint32_t>(
+        (s2 + static_cast<uint64_t>(bytes_per_line + 1) * s1 + r2) % kAdler32Mod);
+    s1 = (s1 + r1) % kAdler32Mod;
+
+    size_t cur_written = static_cast<size_t>(dst - writer.data);
+    crc_pos += crc.update(writer.data + crc_pos, cur_written - crc_pos);
+  }
+
+  if (up_run) flush_run(up_run, dist_up);
+
+  // EOB (symbol 256)
+  bitbuf |= static_cast<uint64_t>(code_tbl[256]) << bitcnt;
+  bitcnt += nbits_tbl[256];
+  flush_bytes();
+
+  writer.bytes_written = static_cast<size_t>(dst - writer.data);
+  writer.buffer = bitbuf;
+  writer.bits_in_buffer = bitcnt;
+  writer.ZeroPadToByte();
+
+  assert(writer.bits_in_buffer == 0);
+  uint32_t adler32 = (s2 << 16) | s1;
+  AppendBE32(adler32, &writer);
+
+  size_t data_len = writer.bytes_written - chunk_length_pos - 8;
+  writer.data[chunk_length_pos + 0] = data_len >> 24;
+  writer.data[chunk_length_pos + 1] = (data_len >> 16) & 0xFF;
+  writer.data[chunk_length_pos + 2] = (data_len >> 8) & 0xFF;
+  writer.data[chunk_length_pos + 3] = data_len & 0xFF;
+
+  auto final_crc =
+      crc.update_final(writer.data + crc_pos, writer.bytes_written - crc_pos);
+  AppendBE32(final_crc, &writer);
+
+  // IEND
+  writer.Write(32, 0);
+  writer.Write(32, 0x444e4549);
+  writer.Write(32, 0x826042ae);
+
+  return writer.bytes_written;
+}
+
 } // namespace
 
 #ifdef FPNGE_SELF_INCLUDE
@@ -1814,6 +2439,22 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
   assert(num_channels != 0 && num_channels <= 4);
   size_t bytes_per_line = bytes_per_channel * num_channels * width;
   assert(row_stride >= bytes_per_line);
+
+  struct FPNGEOptions default_options;
+  if (options == nullptr) {
+    FPNGEFillOptions(&default_options, FPNGE_COMPRESS_LEVEL_DEFAULT,
+                     FPNGE_CICP_NONE);
+    options = &default_options;
+  }
+
+  // options sanity check
+  assert(options->predictor >= 0 && options->predictor <= FPNGE_PREDICTOR_BEST);
+  assert(options->huffman_sample >= 0 && options->huffman_sample <= 127);
+
+  if (options->predictor == FPNGE_PREDICTOR_FIXED_NOOP) {
+    return EncodeNoopSIMD(bytes_per_channel, num_channels, data, width,
+                          row_stride, height, output, options);
+  }
 
   // allows for padding, and for extra initial space for the "left" pixel for
   // predictors.
@@ -1835,18 +2476,6 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
       (intptr_t)aligned_pdata_ptr % SIMD_WIDTH
           ? (SIMD_WIDTH - (intptr_t)aligned_pdata_ptr % SIMD_WIDTH)
           : 0;
-
-  struct FPNGEOptions default_options;
-  if (options == nullptr) {
-    FPNGEFillOptions(&default_options, FPNGE_COMPRESS_LEVEL_DEFAULT,
-                     FPNGE_CICP_NONE);
-    options = &default_options;
-  }
-
-  // options sanity check
-  assert(options->predictor >= 0 && options->predictor <= FPNGE_PREDICTOR_BEST);
-  assert(options->huffman_sample >= 0 && options->huffman_sample <= 127);
-
 
   BitWriter writer;
   writer.data = static_cast<unsigned char *>(output);
