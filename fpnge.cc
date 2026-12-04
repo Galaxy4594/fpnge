@@ -29,6 +29,7 @@
 #if defined(_MSC_VER) && !defined(__clang__)
 #define FORCE_INLINE_LAMBDA
 #define FORCE_INLINE __forceinline
+#define FPNGE_UNLIKELY(x) (x)
 #define __SSE4_1__ 1
 #define __PCLMUL__ 1
 #ifdef __AVX2__
@@ -37,6 +38,7 @@
 #else
 #define FORCE_INLINE_LAMBDA __attribute__((always_inline))
 #define FORCE_INLINE __attribute__((always_inline)) inline
+#define FPNGE_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #endif
 
 #if defined(__x86_64__) || defined(__amd64__) || defined(__LP64) ||            \
@@ -510,15 +512,42 @@ public:
     x2 = _mm_setzero_si128();
     x3 = _mm_setzero_si128();
   }
+  static inline __m128i do_one_fold128(__m128i src, __m128i data) {
+    const auto k128 = _mm_set_epi32(1, 0xe88ef372, 1, 0x4a7fe880);
+    return double_xor(_mm_clmulepi64_si128(src, k128, 0x01),
+                      _mm_clmulepi64_si128(src, k128, 0x10), data);
+  }
   size_t update(const unsigned char *__restrict data, size_t len) {
-    auto amount = len & ~63;
-    for (size_t i = 0; i < amount; i += 64) {
-      x0 = do_one_fold(x0, _mm_loadu_si128((__m128i *)(data + i)));
-      x1 = do_one_fold(x1, _mm_loadu_si128((__m128i *)(data + i + 0x10)));
-      x2 = do_one_fold(x2, _mm_loadu_si128((__m128i *)(data + i + 0x20)));
-      x3 = do_one_fold(x3, _mm_loadu_si128((__m128i *)(data + i + 0x30)));
+    size_t i = 0;
+    if (len >= 128) {
+      __m128i y0 = x0, y1 = x1, y2 = x2, y3 = x3;
+      __m128i y4 = _mm_loadu_si128((const __m128i *)(data + 0x00));
+      __m128i y5 = _mm_loadu_si128((const __m128i *)(data + 0x10));
+      __m128i y6 = _mm_loadu_si128((const __m128i *)(data + 0x20));
+      __m128i y7 = _mm_loadu_si128((const __m128i *)(data + 0x30));
+      i = 64;
+      for (; i + 128 <= len; i += 128) {
+        y0 = do_one_fold128(y0, _mm_loadu_si128((const __m128i *)(data + i + 0x00)));
+        y1 = do_one_fold128(y1, _mm_loadu_si128((const __m128i *)(data + i + 0x10)));
+        y2 = do_one_fold128(y2, _mm_loadu_si128((const __m128i *)(data + i + 0x20)));
+        y3 = do_one_fold128(y3, _mm_loadu_si128((const __m128i *)(data + i + 0x30)));
+        y4 = do_one_fold128(y4, _mm_loadu_si128((const __m128i *)(data + i + 0x40)));
+        y5 = do_one_fold128(y5, _mm_loadu_si128((const __m128i *)(data + i + 0x50)));
+        y6 = do_one_fold128(y6, _mm_loadu_si128((const __m128i *)(data + i + 0x60)));
+        y7 = do_one_fold128(y7, _mm_loadu_si128((const __m128i *)(data + i + 0x70)));
+      }
+      x0 = do_one_fold(y0, y4);
+      x1 = do_one_fold(y1, y5);
+      x2 = do_one_fold(y2, y6);
+      x3 = do_one_fold(y3, y7);
     }
-    return amount;
+    for (; i + 64 <= len; i += 64) {
+      x0 = do_one_fold(x0, _mm_loadu_si128((const __m128i *)(data + i)));
+      x1 = do_one_fold(x1, _mm_loadu_si128((const __m128i *)(data + i + 0x10)));
+      x2 = do_one_fold(x2, _mm_loadu_si128((const __m128i *)(data + i + 0x20)));
+      x3 = do_one_fold(x3, _mm_loadu_si128((const __m128i *)(data + i + 0x30)));
+    }
+    return i;
   }
   uint32_t update_final(const unsigned char *__restrict data, size_t len) {
     if (len >= 64) {
@@ -1032,14 +1061,26 @@ static FORCE_INLINE void WriteBitsLong(MIVEC nbits, MIVEC bits_lo,
   constexpr uint8_t kPerm[] = {0, 1, 2, 3};
 #endif
 
+  unsigned char *__restrict dst = writer->data + writer->bytes_written;
+  uint64_t bitbuf = writer->buffer;
+  size_t bitcnt = writer->bits_in_buffer;
   for (size_t ii = 0; ii < SIMD_WIDTH / 4; ii++) {
     uint64_t bits = bits_a[kPerm[ii]];
 #if FPNGE_USE_PEXT
     bits = _pext_u64(bits, bitmask_a[kPerm[ii]]);
 #endif
-    auto count = nbits_a[ii];
-    writer->Write(count, bits);
+    size_t count = nbits_a[ii];
+    bitbuf |= bits << bitcnt;
+    bitcnt += count;
+    memcpy(dst, &bitbuf, 8);
+    size_t nbytes = bitcnt >> 3;
+    bitcnt &= 7;
+    bitbuf >>= (nbytes << 3);
+    dst += nbytes;
   }
+  writer->bytes_written = static_cast<size_t>(dst - writer->data);
+  writer->buffer = bitbuf;
+  writer->bits_in_buffer = bitcnt;
 }
 
 // as above, but where nbits <= 8, so we can ignore bits_hi
@@ -1124,19 +1165,37 @@ static FORCE_INLINE void WriteBitsShort(MIVEC nbits, MIVEC bits,
 
 #endif
 
+  unsigned char *__restrict dst = writer->data + writer->bytes_written;
+  uint64_t bitbuf = writer->buffer;
+  size_t bitcnt = writer->bits_in_buffer;
   for (size_t ii = 0; ii < SIMD_WIDTH / 8; ii++) {
     uint64_t bits64 = bits_a[ii];
 #if FPNGE_USE_PEXT
     bits64 = _pext_u64(bits64, bitmask_a[ii]);
 #endif
-    if (nbits_a[ii] + writer->bits_in_buffer > 63) {
-      // hope this case rarely occurs
-      writer->Write(16, bits64 & 0xffff);
+    size_t count = nbits_a[ii];
+    if (FPNGE_UNLIKELY(count + bitcnt > 63)) {
+      bitbuf |= (bits64 & 0xffffULL) << bitcnt;
+      bitcnt += 16;
+      memcpy(dst, &bitbuf, 8);
+      size_t nbytes = bitcnt >> 3;
+      bitcnt &= 7;
+      bitbuf >>= (nbytes << 3);
+      dst += nbytes;
       bits64 >>= 16;
-      nbits_a[ii] -= 16;
+      count -= 16;
     }
-    writer->Write(nbits_a[ii], bits64);
+    bitbuf |= bits64 << bitcnt;
+    bitcnt += count;
+    memcpy(dst, &bitbuf, 8);
+    size_t nbytes = bitcnt >> 3;
+    bitcnt &= 7;
+    bitbuf >>= (nbytes << 3);
+    dst += nbytes;
   }
+  writer->bytes_written = static_cast<size_t>(dst - writer->data);
+  writer->buffer = bitbuf;
+  writer->bits_in_buffer = bitcnt;
 }
 
 static FORCE_INLINE void AddApproxCost(MIVEC &total, MIVEC pdata,
@@ -2294,6 +2353,21 @@ static size_t EncodeNoopSIMD(size_t bytes_per_channel, size_t num_channels,
     size_t i = 0;
 
     for (; i < full_end; i += SIMD_WIDTH) {
+      if (prev && up_run >= SIMD_WIDTH) {
+        while (i + 2 * SIMD_WIDTH <= full_end) {
+          auto c0 = MM(cmpeq_epi8)(MMSI(loadu)((const MIVEC *)(row + i)),
+                                   MMSI(loadu)((const MIVEC *)(prev + i)));
+          auto c1 = MM(cmpeq_epi8)(MMSI(loadu)((const MIVEC *)(row + i + SIMD_WIDTH)),
+                                   MMSI(loadu)((const MIVEC *)(prev + i + SIMD_WIDTH)));
+          if (static_cast<uint32_t>(MM(movemask_epi8)(MMSI(and)(c0, c1))) == SIMD_MASK) {
+            up_run += 2 * SIMD_WIDTH;
+            i += 2 * SIMD_WIDTH;
+          } else {
+            break;
+          }
+        }
+        if (i >= full_end) break;
+      }
       auto v = MMSI(loadu)((const MIVEC *)(row + i));
       uint32_t eq_up = 0;
       if (prev) {
@@ -2330,9 +2404,12 @@ static size_t EncodeNoopSIMD(size_t bytes_per_channel, size_t num_channels,
         start = lead;
       }
 
+      constexpr uint32_t kTop3Mask = SIMD_WIDTH == 32 ? 0xE0000000u : 0xE000u;
       size_t avail = SIMD_WIDTH - start;
-      size_t t_up = prev ? std::min<size_t>(avail, ClzSimd(~eq_up)) : 0;
-      size_t t_left = (i >= bpp) ? std::min<size_t>(avail, ClzSimd(~eq_left)) : 0;
+      size_t t_up = (prev && (eq_up & kTop3Mask) == kTop3Mask)
+                        ? std::min<size_t>(avail, ClzSimd(~eq_up)) : 0;
+      size_t t_left = (i >= bpp && (eq_left & kTop3Mask) == kTop3Mask)
+                          ? std::min<size_t>(avail, ClzSimd(~eq_left)) : 0;
       size_t lit_end = SIMD_WIDTH;
       if (t_up >= min_up_tail && t_up >= t_left) {
         lit_end = SIMD_WIDTH - t_up;
