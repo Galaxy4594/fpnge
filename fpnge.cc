@@ -484,13 +484,17 @@ static void WriteHuffmanCode(const HuffmanTable &table,
 }
 
 #if defined(FPNGE_PCLMUL) || defined(__PCLMUL__)
-alignas(32) static const uint8_t pshufb_shf_table[] = {
+alignas(64) static const uint8_t pshufb_shf_table[] = {
     0x80, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a,
     0x8b, 0x8c, 0x8d, 0x8e, 0x8f, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05,
     0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f};
 
 class Crc32 {
   __m128i x0, x1, x2, x3;
+#if FPNGE_AVX2 && (defined(__clang__) || defined(__GNUC__)) &&                 \
+    !defined(_MSC_VER) && !defined(FPNGE_SELF_INCLUDE)
+  bool has_vpclmul;
+#endif
 
   static inline __m128i double_xor(__m128i a, __m128i b, __m128i c) {
 #ifdef __AVX512VL__
@@ -511,13 +515,71 @@ public:
     x1 = _mm_setzero_si128();
     x2 = _mm_setzero_si128();
     x3 = _mm_setzero_si128();
+#if FPNGE_AVX2 && (defined(__clang__) || defined(__GNUC__)) &&                 \
+    !defined(_MSC_VER) && !defined(FPNGE_SELF_INCLUDE)
+    static const bool s_has_vpclmul = __builtin_cpu_supports("vpclmulqdq");
+    has_vpclmul = s_has_vpclmul;
+#endif
   }
   static inline __m128i do_one_fold128(__m128i src, __m128i data) {
     const auto k128 = _mm_set_epi32(1, 0xe88ef372, 1, 0x4a7fe880);
     return double_xor(_mm_clmulepi64_si128(src, k128, 0x01),
                       _mm_clmulepi64_si128(src, k128, 0x10), data);
   }
+#if FPNGE_AVX2 && (defined(__clang__) || defined(__GNUC__)) &&                 \
+    !defined(_MSC_VER) && !defined(FPNGE_SELF_INCLUDE)
+  __attribute__((target("avx2,vpclmulqdq"), always_inline))
+  static inline __m256i fold256(__m256i src, __m256i d, __m256i k) {
+    return _mm256_xor_si256(
+        _mm256_xor_si256(_mm256_clmulepi64_epi128(src, k, 0x01),
+                         _mm256_clmulepi64_epi128(src, k, 0x10)),
+        d);
+  }
+  __attribute__((target("avx2,vpclmulqdq")))
+  size_t update_vpclmul(const unsigned char *__restrict data, size_t len) {
+    const __m256i k128 = _mm256_set_epi64x(
+        static_cast<long long>(0x1e88ef372ULL),
+        static_cast<long long>(0x14a7fe880ULL),
+        static_cast<long long>(0x1e88ef372ULL),
+        static_cast<long long>(0x14a7fe880ULL));
+    const __m256i k64 = _mm256_set_epi64x(
+        static_cast<long long>(0x154442bd4ULL),
+        static_cast<long long>(0x1c6e41596ULL),
+        static_cast<long long>(0x154442bd4ULL),
+        static_cast<long long>(0x1c6e41596ULL));
+    __m256i v0 = _mm256_set_m128i(x1, x0);
+    __m256i v1 = _mm256_set_m128i(x3, x2);
+    __m256i v2 = _mm256_loadu_si256((const __m256i *)(data + 0));
+    __m256i v3 = _mm256_loadu_si256((const __m256i *)(data + 32));
+    size_t i = 64;
+    for (; i + 128 <= len; i += 128) {
+      v0 = fold256(v0, _mm256_loadu_si256((const __m256i *)(data + i + 0)), k128);
+      v1 = fold256(v1, _mm256_loadu_si256((const __m256i *)(data + i + 32)), k128);
+      v2 = fold256(v2, _mm256_loadu_si256((const __m256i *)(data + i + 64)), k128);
+      v3 = fold256(v3, _mm256_loadu_si256((const __m256i *)(data + i + 96)), k128);
+    }
+    v0 = fold256(v0, v2, k64);
+    v1 = fold256(v1, v3, k64);
+    x0 = _mm256_castsi256_si128(v0);
+    x1 = _mm256_extracti128_si256(v0, 1);
+    x2 = _mm256_castsi256_si128(v1);
+    x3 = _mm256_extracti128_si256(v1, 1);
+    for (; i + 64 <= len; i += 64) {
+      x0 = do_one_fold(x0, _mm_loadu_si128((const __m128i *)(data + i)));
+      x1 = do_one_fold(x1, _mm_loadu_si128((const __m128i *)(data + i + 0x10)));
+      x2 = do_one_fold(x2, _mm_loadu_si128((const __m128i *)(data + i + 0x20)));
+      x3 = do_one_fold(x3, _mm_loadu_si128((const __m128i *)(data + i + 0x30)));
+    }
+    return i;
+  }
+#endif
   size_t update(const unsigned char *__restrict data, size_t len) {
+#if FPNGE_AVX2 && (defined(__clang__) || defined(__GNUC__)) &&                 \
+    !defined(_MSC_VER) && !defined(FPNGE_SELF_INCLUDE)
+    if (len >= 1024 && has_vpclmul) {
+      return update_vpclmul(data, len);
+    }
+#endif
     size_t i = 0;
     if (len >= 128) {
       __m128i y0 = x0, y1 = x1, y2 = x2, y3 = x3;
@@ -599,9 +661,6 @@ public:
     }
 
     const auto k3k4 = _mm_set_epi32(1, 0x751997d0, 0, 0xccaa009e);
-    const auto k5k4 = _mm_set_epi32(1, 0x63cd6124, 0, 0xccaa009e);
-    const auto poly = _mm_set_epi32(1, 0xdb710640, 0, 0xf7011641);
-
     x0 = double_xor(x1, _mm_clmulepi64_si128(x0, k3k4, 0x10),
                     _mm_clmulepi64_si128(x0, k3k4, 0x01));
     x0 = double_xor(x2, _mm_clmulepi64_si128(x0, k3k4, 0x10),
@@ -609,27 +668,15 @@ public:
     x0 = double_xor(x3, _mm_clmulepi64_si128(x0, k3k4, 0x10),
                     _mm_clmulepi64_si128(x0, k3k4, 0x01));
 
-    x1 =
-        _mm_xor_si128(_mm_clmulepi64_si128(x0, k5k4, 0), _mm_srli_si128(x0, 8));
-
-    x0 = _mm_slli_si128(x1, 4);
-    x0 = _mm_clmulepi64_si128(x0, k5k4, 0x10);
-#ifdef __AVX512VL__
-    x0 = _mm_ternarylogic_epi32(x0, x1, _mm_set_epi32(0, -1, -1, 0), 0x28);
-#else
-    x1 = _mm_and_si128(x1, _mm_set_epi32(0, -1, -1, 0));
-    x0 = _mm_xor_si128(x0, x1);
-#endif
-
-    x1 = _mm_clmulepi64_si128(x0, poly, 0);
-    x1 = _mm_clmulepi64_si128(x1, poly, 0x10);
-#ifdef __AVX512VL__
-    x1 = _mm_ternarylogic_epi32(x1, x0, x0, 0xC3); // NOT(XOR(x1, x0))
-#else
-    x0 = _mm_xor_si128(x0, _mm_set_epi32(0, -1, -1, 0));
-    x1 = _mm_xor_si128(x1, x0);
-#endif
-    return _mm_extract_epi32(x1, 2);
+    // 3-multiply 96-bit Barrett reduction (crc-turbo / crc32fast / libdeflate).
+    x0 = _mm_xor_si128(_mm_clmulepi64_si128(x0, k3k4, 0x00),
+                       _mm_srli_si128(x0, 8));
+    const auto barrett = _mm_set_epi64x(
+        static_cast<long long>(0x1db710641ULL),
+        static_cast<long long>(0xb4e5b025f7011641ULL));
+    x1 = _mm_clmulepi64_si128(x0, barrett, 0x00);
+    x1 = _mm_clmulepi64_si128(x1, barrett, 0x10);
+    return ~static_cast<uint32_t>(_mm_extract_epi32(_mm_xor_si128(x0, x1), 2));
   }
 };
 #else
@@ -2058,6 +2105,20 @@ static void WriteNoopHuffmanCode(const NoopHuffmanTable &table,
   }
 }
 
+static FORCE_INLINE uint32_t hadd_adler(MIVEC v) {
+#if FPNGE_AVX2
+  __m128i sum = _mm_add_epi32(_mm256_castsi256_si128(v),
+                              _mm256_extracti128_si256(v, 1));
+#else
+  __m128i sum = v;
+#endif
+  __m128i hi = _mm_unpackhi_epi64(sum, sum);
+  sum = _mm_add_epi32(sum, hi);
+  hi = _mm_shuffle_epi32(sum, 0xB1);
+  sum = _mm_add_epi32(sum, hi);
+  return static_cast<uint32_t>(_mm_cvtsi128_si32(sum));
+}
+
 static FORCE_INLINE void Adler32RowZeroInit(const unsigned char *__restrict row,
                                             size_t len, uint32_t &r1_out,
                                             uint32_t &r2_out) {
@@ -2075,10 +2136,23 @@ static FORCE_INLINE void Adler32RowZeroInit(const unsigned char *__restrict row,
 #endif
   size_t i = 0;
   while (i + SIMD_WIDTH <= len) {
-    size_t blk_end = std::min(len & ~(size_t(SIMD_WIDTH) - 1), i + 5440);
-    auto vs1 = INT2VEC(s1);
+    size_t blk_end = std::min(len & ~(size_t(SIMD_WIDTH) - 1), i + 5504);
+    size_t n_blocks = (blk_end - i) / SIMD_WIDTH;
+    auto vs1_sum = INT2VEC(static_cast<uint32_t>(s1 * n_blocks));
+    auto vs1 = vzero;
     auto vs2 = INT2VEC(s2);
-    auto vs1_sum = vzero;
+    for (; i + 2 * SIMD_WIDTH <= blk_end; i += 2 * SIMD_WIDTH) {
+      auto v0 = MMSI(loadu)((const MIVEC *)(row + i));
+      auto v1 = MMSI(loadu)((const MIVEC *)(row + i + SIMD_WIDTH));
+      vs1_sum = MM(add_epi32)(vs1_sum, vs1);
+      vs1 = MM(add_epi32)(vs1, MM(sad_epu8)(v0, vzero));
+      vs1_sum = MM(add_epi32)(vs1_sum, vs1);
+      vs1 = MM(add_epi32)(vs1, MM(sad_epu8)(v1, vzero));
+      auto bm0 = MM(maddubs_epi16)(v0, vmuls);
+      auto bm1 = MM(maddubs_epi16)(v1, vmuls);
+      // max(bm0 + bm1) = 2 * 255 * (32 + 31) = 32130 <= 32767 (signed int16 safe)
+      vs2 = MM(add_epi32)(vs2, MM(madd_epi16)(MM(add_epi16)(bm0, bm1), vones));
+    }
     for (; i < blk_end; i += SIMD_WIDTH) {
       auto v = MMSI(loadu)((const MIVEC *)(row + i));
       vs1_sum = MM(add_epi32)(vs1_sum, vs1);
@@ -2087,8 +2161,8 @@ static FORCE_INLINE void Adler32RowZeroInit(const unsigned char *__restrict row,
       vs2 = MM(add_epi32)(vs2, MM(madd_epi16)(bm, vones));
     }
     vs2 = MM(add_epi32)(vs2, MM(slli_epi32)(vs1_sum, SIMD_WIDTH == 32 ? 5 : 4));
-    s1 = hadd(vs1) % kAdler32Mod;
-    s2 = hadd(vs2) % kAdler32Mod;
+    s1 = (s1 + hadd_adler(vs1)) % kAdler32Mod;
+    s2 = hadd_adler(vs2) % kAdler32Mod;
   }
   for (; i < len; i++) {
     s1 += row[i];
