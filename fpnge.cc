@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -209,7 +210,7 @@ struct HuffmanTable {
   // max_limit[i], so to minimize sum(nbits[i] * freqs[i]).
   static void ComputeCodeLengths(const uint64_t *freqs, size_t n,
                                  uint8_t *min_limit, uint8_t *max_limit,
-                                 uint8_t *nbits) {
+                                 uint8_t *nbits, size_t target_slots = 0) {
     size_t precision = 0;
     uint64_t freqsum = 0;
     for (size_t i = 0; i < n; i++) {
@@ -220,36 +221,62 @@ struct HuffmanTable {
       assert(min_limit[i] <= max_limit[i]);
       precision = std::max<size_t>(max_limit[i], precision);
     }
-    uint64_t infty = freqsum * precision;
-    std::vector<uint64_t> dynp(((1U << precision) + 1) * (n + 1), infty);
-    auto d = [&](size_t sym, size_t off) -> uint64_t & {
-      return dynp[sym * ((1 << precision) + 1) + off];
+    const size_t max_off =
+        target_slots ? target_slots : (size_t(1) << precision);
+    const size_t stride = max_off + 1;
+
+    auto run_dp = [&](auto *dynp) {
+      using T = typename std::remove_pointer<decltype(dynp)>::type;
+      const T infty = static_cast<T>(freqsum * precision);
+      std::fill(dynp, dynp + stride * (n + 1), infty);
+      dynp[0] = 0;
+      for (size_t sym = 0; sym < n; sym++) {
+        const T *prev_row = dynp + sym * stride;
+        T *cur_row = dynp + (sym + 1) * stride;
+        const T f = static_cast<T>(freqs[sym]);
+        for (size_t bits = min_limit[sym]; bits <= max_limit[sym]; bits++) {
+          const size_t off_delta = size_t(1) << (precision - bits);
+          const T add = f * static_cast<T>(bits);
+          for (size_t off = 0; off + off_delta <= max_off; off++) {
+            T cand = prev_row[off] + add;
+            if (cand < cur_row[off + off_delta]) {
+              cur_row[off + off_delta] = cand;
+            }
+          }
+        }
+      }
+      size_t sym = n;
+      size_t off = max_off;
+      while (sym-- > 0) {
+        assert(off > 0);
+        const T *prev_row = dynp + sym * stride;
+        const T cur_val = dynp[(sym + 1) * stride + off];
+        const T f = static_cast<T>(freqs[sym]);
+        for (size_t bits = min_limit[sym]; bits <= max_limit[sym]; bits++) {
+          const size_t off_delta = size_t(1) << (precision - bits);
+          if (off_delta <= off &&
+              cur_val == prev_row[off - off_delta] + f * static_cast<T>(bits)) {
+            off -= off_delta;
+            nbits[sym] = bits;
+            break;
+          }
+        }
+      }
     };
-    d(0, 0) = 0;
-    for (size_t sym = 0; sym < n; sym++) {
-      for (size_t bits = min_limit[sym]; bits <= max_limit[sym]; bits++) {
-        size_t off_delta = 1U << (precision - bits);
-        for (size_t off = 0; off + off_delta <= (1U << precision); off++) {
-          d(sym + 1, off + off_delta) = std::min(
-              d(sym, off) + freqs[sym] * bits, d(sym + 1, off + off_delta));
-        }
-      }
-    }
 
-    size_t sym = n;
-    size_t off = 1U << precision;
-
-    while (sym-- > 0) {
-      assert(off > 0);
-      for (size_t bits = min_limit[sym]; bits <= max_limit[sym]; bits++) {
-        size_t off_delta = 1U << (precision - bits);
-        if (off_delta <= off &&
-            d(sym + 1, off) == d(sym, off - off_delta) + freqs[sym] * bits) {
-          off -= off_delta;
-          nbits[sym] = bits;
-          break;
-        }
-      }
+    // Stack fast path (fits in L1/L2, zero heap allocs for all fpnge calls).
+    constexpr size_t kMaxStackElems = 34 * 242;
+    const size_t total_elems = stride * (n + 1);
+    if (total_elems <= kMaxStackElems &&
+        freqsum * precision < (uint64_t(1) << 31)) {
+      uint32_t stack_dp[kMaxStackElems];
+      run_dp(stack_dp);
+    } else if (total_elems <= kMaxStackElems) {
+      uint64_t stack_dp[kMaxStackElems];
+      run_dp(stack_dp);
+    } else {
+      std::vector<uint64_t> heap_dp(total_elems);
+      run_dp(heap_dp.data());
     }
   }
 
@@ -277,31 +304,25 @@ struct HuffmanTable {
       data[i] = collected_data[i] + kBaselineData[i];
     }
 
-    // Compute Huffman code length ensuring that all the "fake" symbols for [16,
-    // 240) and [255, 285) have their maximum length.
-    uint64_t collapsed_data[16 + 14 + 16 + 2] = {};
-    uint8_t collapsed_min_limit[16 + 14 + 16 + 2] = {};
-    uint8_t collapsed_max_limit[16 + 14 + 16 + 2];
-    for (size_t i = 0; i < 48; i++) {
-      collapsed_max_limit[i] = 8;
+    // The 15 fake symbols (14 mid groups + 1 tail group) are fixed at length 8,
+    // consuming 15 of the 256 Kraft slots. Solve DP only on the 33 free symbols
+    // over the remaining 241 slots (mathematically identical to the 48-symbol DP).
+    uint64_t free_data[33];
+    uint8_t free_min[33] = {};
+    uint8_t free_max[33];
+    for (size_t i = 0; i < 33; i++) {
+      free_max[i] = 8;
     }
     for (size_t i = 0; i < 16; i++) {
-      collapsed_data[i] = data[i];
-    }
-    for (size_t i = 0; i < 14; i++) {
-      collapsed_data[16 + i] = 1;
-      collapsed_min_limit[16 + i] = 8;
+      free_data[i] = data[i];
     }
     for (size_t j = 0; j < 16; j++) {
-      collapsed_data[16 + 14 + j] += data[240 + j];
+      free_data[16 + j] = data[240 + j];
     }
-    collapsed_data[16 + 14 + 16] = 1;
-    collapsed_min_limit[16 + 14 + 16] = 8;
-    collapsed_data[16 + 14 + 16 + 1] = data[285];
+    free_data[32] = data[285];
 
-    uint8_t collapsed_nbits[48] = {};
-    ComputeCodeLengths(collapsed_data, 48, collapsed_min_limit,
-                       collapsed_max_limit, collapsed_nbits);
+    uint8_t free_nbits[33] = {};
+    ComputeCodeLengths(free_data, 33, free_min, free_max, free_nbits, 256 - 15);
 
     // Compute "extra" code lengths for symbols >= 256, except 285.
     uint8_t tail_nbits[29] = {};
@@ -315,20 +336,18 @@ struct HuffmanTable {
                        tail_nbits);
 
     for (size_t i = 0; i < 16; i++) {
-      nbits[i] = collapsed_nbits[i];
+      nbits[i] = free_nbits[i];
     }
-    for (size_t i = 0; i < 14; i++) {
-      for (size_t j = 0; j < 16; j++) {
-        nbits[(i + 1) * 16 + j] = collapsed_nbits[16 + i] + 4;
-      }
+    for (size_t i = 16; i < 240; i++) {
+      nbits[i] = 12;
     }
     for (size_t i = 0; i < 16; i++) {
-      nbits[240 + i] = collapsed_nbits[30 + i];
+      nbits[240 + i] = free_nbits[16 + i];
     }
     for (size_t i = 0; i < 29; i++) {
-      nbits[256 + i] = collapsed_nbits[46] + tail_nbits[i];
+      nbits[256 + i] = 8 + tail_nbits[i];
     }
-    nbits[285] = collapsed_nbits[47];
+    nbits[285] = free_nbits[32];
   }
 
   void ComputeCanonicalCode(const uint8_t *nbits, uint16_t *bits) {
@@ -1254,11 +1273,13 @@ static FORCE_INLINE void AddApproxCost(MIVEC &total, MIVEC pdata,
 }
 
 static uint8_t
-SelectPredictor(size_t bytes_per_line, const unsigned char *current_row_buf,
-                const unsigned char *top_buf, const unsigned char *left_buf,
-                const unsigned char *topleft_buf, unsigned char *paeth_data,
-                const HuffmanTable &table, const struct FPNGEOptions *options,
-                size_t raw_bpp = 0) {
+SelectPredictor(size_t bytes_per_line,
+                const unsigned char *__restrict current_row_buf,
+                const unsigned char *__restrict top_buf,
+                const unsigned char *__restrict left_buf,
+                const unsigned char *__restrict topleft_buf,
+                unsigned char *__restrict paeth_data, const HuffmanTable &table,
+                const struct FPNGEOptions *options, size_t raw_bpp = 0) {
   if (options->predictor <= 4) {
     return options->predictor;
   }
@@ -1394,8 +1415,9 @@ SelectPredictor(size_t bytes_per_line, const unsigned char *current_row_buf,
     run = 0;
   };
 
-  auto add_full_cost = [&](const MIVEC bytes, MIVEC &cost_direct, size_t &run,
-                           size_t &cost_rle) FORCE_INLINE_LAMBDA {
+  // Max literal code length is mid_nbits (12), so 16 vectors fit safely in uint8_t (<= 192 < 255).
+  auto add_full_acc = [&](const MIVEC bytes, MIVEC &acc, size_t &run,
+                          size_t &cost_rle) FORCE_INLINE_LAMBDA {
     unsigned pdatais0 = MM(movemask_epi8)(MM(cmpeq_epi8)(bytes, vzero));
     if (pdatais0 == SIMD_MASK) {
       run += SIMD_WIDTH;
@@ -1407,7 +1429,7 @@ SelectPredictor(size_t bytes_per_line, const unsigned char *current_row_buf,
     auto nbits = MM(blendv_epi8)(MM(shuffle_epi8)(v_low16, data_for_lut),
                                  MM(shuffle_epi8)(v_hi16, data_for_lut), bytes);
     nbits = MM(blendv_epi8)(v_mid, nbits, use_lowhi);
-    cost_direct = MM(add_epi32)(cost_direct, MM(sad_epu8)(nbits, vzero));
+    acc = MM(add_epi8)(acc, nbits);
   };
 
   auto add_tail_cost = [&](const MIVEC bytes, size_t bytes_rem, unsigned mask,
@@ -1430,31 +1452,54 @@ SelectPredictor(size_t bytes_per_line, const unsigned char *current_row_buf,
 
   size_t i = 0;
   if (raw_bpp != 0 && SIMD_WIDTH <= bytes_per_line) {
-    add_full_cost(PredictVecRaw<1>(current_row_buf, top_buf, raw_bpp), c1, run1,
-                  rle1);
-    add_full_cost(PredictVecRaw<2>(current_row_buf, top_buf, raw_bpp), c2, run2,
-                  rle2);
-    add_full_cost(PredictVecRaw<3>(current_row_buf, top_buf, raw_bpp), c3, run3,
-                  rle3);
+    MIVEC a1 = vzero, a2 = vzero, a3 = vzero, a4 = vzero;
+    add_full_acc(PredictVecRaw<1>(current_row_buf, top_buf, raw_bpp), a1, run1,
+                 rle1);
+    add_full_acc(PredictVecRaw<2>(current_row_buf, top_buf, raw_bpp), a2, run2,
+                 rle2);
+    add_full_acc(PredictVecRaw<3>(current_row_buf, top_buf, raw_bpp), a3, run3,
+                 rle3);
     auto p4 = PredictVecRaw<4>(current_row_buf, top_buf, raw_bpp);
     MMSI(store)((MIVEC *)paeth_data, p4);
-    add_full_cost(p4, c4, run4, rle4);
+    add_full_acc(p4, a4, run4, rle4);
+    c1 = MM(add_epi32)(c1, MM(sad_epu8)(a1, vzero));
+    c2 = MM(add_epi32)(c2, MM(sad_epu8)(a2, vzero));
+    c3 = MM(add_epi32)(c3, MM(sad_epu8)(a3, vzero));
+    c4 = MM(add_epi32)(c4, MM(sad_epu8)(a4, vzero));
     i = SIMD_WIDTH;
   }
-  for (; i + SIMD_WIDTH <= bytes_per_line; i += SIMD_WIDTH) {
-    add_full_cost(
-        PredictVec<1>(current_row_buf, top_buf, left_buf, topleft_buf, i), c1,
-        run1, rle1);
-    add_full_cost(
-        PredictVec<2>(current_row_buf, top_buf, left_buf, topleft_buf, i), c2,
-        run2, rle2);
-    add_full_cost(
-        PredictVec<3>(current_row_buf, top_buf, left_buf, topleft_buf, i), c3,
-        run3, rle3);
-    auto p4 =
-        PredictVec<4>(current_row_buf, top_buf, left_buf, topleft_buf, i);
-    MMSI(store)((MIVEC *)(paeth_data + i), p4);
-    add_full_cost(p4, c4, run4, rle4);
+  const size_t full_end_best = bytes_per_line & ~(size_t(SIMD_WIDTH) - 1);
+  while (i < full_end_best) {
+    MIVEC a1 = vzero, a2 = vzero, a3 = vzero, a4 = vzero;
+    size_t blk_end = std::min(full_end_best, i + 16 * SIMD_WIDTH);
+    for (; i < blk_end; i += SIMD_WIDTH) {
+      auto cur = MMSI(loadu)((const MIVEC *)(current_row_buf + i));
+      auto top = MMSI(loadu)((const MIVEC *)(top_buf + i));
+      auto left = MMSI(loadu)((const MIVEC *)(left_buf + i));
+      auto tl = MMSI(loadu)((const MIVEC *)(topleft_buf + i));
+      add_full_acc(MM(sub_epi8)(cur, left), a1, run1, rle1);
+      add_full_acc(MM(sub_epi8)(cur, top), a2, run2, rle2);
+      auto avg_pred =
+          MM(sub_epi8)(MM(add_epi8)(top, left), MM(avg_epu8)(top, left));
+      add_full_acc(MM(sub_epi8)(cur, avg_pred), a3, run3, rle3);
+      auto mn = MM(min_epu8)(left, top);
+      auto mx = MM(max_epu8)(left, top);
+      auto pa = MM(subs_epu8)(mx, tl);
+      auto pb = MM(subs_epu8)(tl, mn);
+      auto min_pab = MM(min_epu8)(pa, pb);
+      auto pc = MM(sub_epi8)(MM(max_epu8)(pa, pb), min_pab);
+      auto min_pabc = MM(min_epu8)(min_pab, pc);
+      auto use_a = MM(cmpeq_epi8)(min_pabc, pa);
+      auto use_b = MM(cmpeq_epi8)(min_pabc, pb);
+      auto p4 = MM(sub_epi8)(
+          cur, MM(blendv_epi8)(MM(blendv_epi8)(tl, mx, use_b), mn, use_a));
+      MMSI(store)((MIVEC *)(paeth_data + i), p4);
+      add_full_acc(p4, a4, run4, rle4);
+    }
+    c1 = MM(add_epi32)(c1, MM(sad_epu8)(a1, vzero));
+    c2 = MM(add_epi32)(c2, MM(sad_epu8)(a2, vzero));
+    c3 = MM(add_epi32)(c3, MM(sad_epu8)(a3, vzero));
+    c4 = MM(add_epi32)(c4, MM(sad_epu8)(a4, vzero));
   }
   size_t bytes_rem = bytes_per_line ^ i;
   if (bytes_rem) {
@@ -1667,13 +1712,22 @@ CollectSymbolCounts(size_t bytes_per_line, const unsigned char *current_row_buf,
                     const unsigned char *top_buf, const unsigned char *left_buf,
                     const unsigned char *topleft_buf, unsigned char *paeth_data,
                     uint64_t *__restrict symbol_counts,
-                    const struct FPNGEOptions *options) {
+                    const struct FPNGEOptions *options, size_t raw_bpp = 0) {
 
-  auto encode_chunk_cb = [&](const MIVEC pdata, const size_t bytes_in_vec) {
+  uint32_t c0[256] = {}, c1[256] = {}, c2[256] = {}, c3[256] = {};
+  auto encode_chunk_cb = [&](const MIVEC pdata,
+                             const size_t bytes_in_vec) FORCE_INLINE_LAMBDA {
     alignas(SIMD_WIDTH) uint8_t predicted_data[SIMD_WIDTH];
     MMSI(store)((MIVEC *)predicted_data, pdata);
-    for (size_t i = 0; i < bytes_in_vec; i++) {
-      symbol_counts[predicted_data[i]] += 1;
+    size_t k = 0;
+    for (; k + 4 <= bytes_in_vec; k += 4) {
+      c0[predicted_data[k]]++;
+      c1[predicted_data[k + 1]]++;
+      c2[predicted_data[k + 2]]++;
+      c3[predicted_data[k + 3]]++;
+    }
+    for (; k < bytes_in_vec; k++) {
+      c0[predicted_data[k]]++;
     }
   };
 
@@ -1713,18 +1767,23 @@ CollectSymbolCounts(size_t bytes_per_line, const unsigned char *current_row_buf,
     static const HuffmanTable dummy_table;
     uint8_t predictor =
         SelectPredictor(bytes_per_line, current_row_buf, top_buf, left_buf,
-                        topleft_buf, paeth_data, dummy_table, options);
+                        topleft_buf, paeth_data, dummy_table, options, raw_bpp);
     if (predictor == 4) {
       ProcessRow<0>(bytes_per_line, paeth_data, nullptr, nullptr, nullptr,
-                    encode_chunk_cb, adler_chunk_cb, encode_rle_cb);
+                    encode_chunk_cb, adler_chunk_cb, encode_rle_cb, 0);
     } else {
       ProcessRow(predictor, bytes_per_line, current_row_buf, top_buf, left_buf,
-                 topleft_buf, encode_chunk_cb, adler_chunk_cb, encode_rle_cb);
+                 topleft_buf, encode_chunk_cb, adler_chunk_cb, encode_rle_cb,
+                 raw_bpp);
     }
   } else {
     uint8_t predictor = options->predictor > 4 ? 4 : options->predictor;
     ProcessRow(predictor, bytes_per_line, current_row_buf, top_buf, left_buf,
-               topleft_buf, encode_chunk_cb, adler_chunk_cb, encode_rle_cb);
+               topleft_buf, encode_chunk_cb, adler_chunk_cb, encode_rle_cb,
+               raw_bpp);
+  }
+  for (size_t s = 0; s < 256; s++) {
+    symbol_counts[s] += static_cast<uint64_t>(c0[s]) + c1[s] + c2[s] + c3[s];
   }
 }
 
@@ -2539,7 +2598,9 @@ static size_t EncodeNoopSIMD(size_t bytes_per_channel, size_t num_channels,
     s1 = (s1 + r1) % kAdler32Mod;
 
     size_t cur_written = static_cast<size_t>(dst - writer.data);
-    crc_pos += crc.update(writer.data + crc_pos, cur_written - crc_pos);
+    if (cur_written - crc_pos >= 8192) {
+      crc_pos += crc.update(writer.data + crc_pos, cur_written - crc_pos);
+    }
   }
 
   if (up_run) flush_run(up_run, dist_up);
@@ -2621,12 +2682,16 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
                          ? (SIMD_WIDTH - (intptr_t)aligned_buf_ptr % SIMD_WIDTH)
                          : 0;
 
-  std::vector<unsigned char> pdata_buf(bytes_per_line_buf + SIMD_WIDTH - 1);
-  unsigned char *aligned_pdata_ptr = pdata_buf.data();
-  aligned_pdata_ptr +=
-      (intptr_t)aligned_pdata_ptr % SIMD_WIDTH
-          ? (SIMD_WIDTH - (intptr_t)aligned_pdata_ptr % SIMD_WIDTH)
-          : 0;
+  std::vector<unsigned char> pdata_buf;
+  unsigned char *aligned_pdata_ptr = nullptr;
+  if (options->predictor > 4) {
+    pdata_buf.resize(bytes_per_line_buf + SIMD_WIDTH - 1);
+    aligned_pdata_ptr = pdata_buf.data();
+    aligned_pdata_ptr +=
+        (intptr_t)aligned_pdata_ptr % SIMD_WIDTH
+            ? (SIMD_WIDTH - (intptr_t)aligned_pdata_ptr % SIMD_WIDTH)
+            : 0;
+  }
 
   BitWriter writer;
   writer.data = static_cast<unsigned char *>(output);
@@ -2653,29 +2718,53 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
     y1 = 1;
   }
 
+  const bool can_direct =
+      ((FPNGEColorChannelOrder)options->channel_order == FPNGE_ORDER_RGB ||
+       num_channels <= 2) &&
+      bytes_per_line >= SIMD_WIDTH && row_stride >= SIMD_WIDTH;
+  const size_t bpp = bytes_per_channel * num_channels;
+  bool touched_buf = false;
+  size_t last_copied_y = ~size_t(0);
+
   for (size_t y = y0; y < y1; y++) {
     const unsigned char *current_row_in =
         static_cast<const unsigned char *>(data) + row_stride * y;
-    unsigned char *current_row_buf =
-        aligned_buf_ptr + (y % 2 ? bytes_per_line_buf : 0);
-    const unsigned char *top_buf =
-        aligned_buf_ptr + ((y + 1) % 2 ? bytes_per_line_buf : 0);
-    const unsigned char *left_buf =
-        current_row_buf - bytes_per_channel * num_channels;
-    const unsigned char *topleft_buf =
-        top_buf - bytes_per_channel * num_channels;
-
-    CopyRow(current_row_buf, current_row_in, num_channels, bytes_per_channel,
-            (FPNGEColorChannelOrder)options->channel_order, width);
     if (y == y0 && y != 0) {
       continue;
     }
-
-    CollectSymbolCounts(bytes_per_line, current_row_buf, top_buf, left_buf,
-                        topleft_buf, aligned_pdata_ptr, symbol_counts, options);
+    if (can_direct && y >= 2 && y + 1 < height) {
+      const unsigned char *prev_row_in = current_row_in - row_stride;
+      CollectSymbolCounts(bytes_per_line, current_row_in, prev_row_in,
+                          current_row_in - bpp, prev_row_in - bpp,
+                          aligned_pdata_ptr, symbol_counts, options, bpp);
+    } else {
+      if (y > 0 && last_copied_y != y - 1) {
+        unsigned char *prev_buf =
+            aligned_buf_ptr + ((y - 1) % 2 ? bytes_per_line_buf : 0);
+        CopyRow(prev_buf, current_row_in - row_stride, num_channels,
+                bytes_per_channel,
+                (FPNGEColorChannelOrder)options->channel_order, width);
+        touched_buf = true;
+      }
+      unsigned char *current_row_buf =
+          aligned_buf_ptr + (y % 2 ? bytes_per_line_buf : 0);
+      const unsigned char *top_buf =
+          aligned_buf_ptr + ((y + 1) % 2 ? bytes_per_line_buf : 0);
+      const unsigned char *left_buf = current_row_buf - bpp;
+      const unsigned char *topleft_buf = top_buf - bpp;
+      CopyRow(current_row_buf, current_row_in, num_channels, bytes_per_channel,
+              (FPNGEColorChannelOrder)options->channel_order, width);
+      last_copied_y = y;
+      touched_buf = true;
+      CollectSymbolCounts(bytes_per_line, current_row_buf, top_buf, left_buf,
+                          topleft_buf, aligned_pdata_ptr, symbol_counts,
+                          options, 0);
+    }
   }
 
-  memset(buf.data(), 0, buf.size());
+  if (touched_buf) {
+    memset(buf.data(), 0, buf.size());
+  }
 
   HuffmanTable huffman_table(symbol_counts);
 
@@ -2686,11 +2775,6 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
   Crc32 crc;
   uint32_t s1 = 1;
   uint32_t s2 = 0;
-  const bool can_direct =
-      ((FPNGEColorChannelOrder)options->channel_order == FPNGE_ORDER_RGB ||
-       num_channels <= 2) &&
-      bytes_per_line >= SIMD_WIDTH && row_stride >= SIMD_WIDTH;
-  const size_t bpp = bytes_per_channel * num_channels;
   for (size_t y = 0; y < height; y++) {
     const unsigned char *current_row_in =
         static_cast<const unsigned char *>(data) + row_stride * y;
@@ -2722,8 +2806,10 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
                    &writer, options, 0);
     }
 
-    crc_pos +=
-        crc.update(writer.data + crc_pos, writer.bytes_written - crc_pos);
+    if (writer.bytes_written - crc_pos >= 8192) {
+      crc_pos +=
+          crc.update(writer.data + crc_pos, writer.bytes_written - crc_pos);
+    }
   }
 
   // EOB
