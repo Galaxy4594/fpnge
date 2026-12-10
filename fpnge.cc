@@ -579,16 +579,14 @@ public:
     }
     v0 = fold256(v0, v2, k64);
     v1 = fold256(v1, v3, k64);
+    for (; i + 64 <= len; i += 64) {
+      v0 = fold256(v0, _mm256_loadu_si256((const __m256i *)(data + i + 0)), k64);
+      v1 = fold256(v1, _mm256_loadu_si256((const __m256i *)(data + i + 32)), k64);
+    }
     x0 = _mm256_castsi256_si128(v0);
     x1 = _mm256_extracti128_si256(v0, 1);
     x2 = _mm256_castsi256_si128(v1);
     x3 = _mm256_extracti128_si256(v1, 1);
-    for (; i + 64 <= len; i += 64) {
-      x0 = do_one_fold(x0, _mm_loadu_si128((const __m128i *)(data + i)));
-      x1 = do_one_fold(x1, _mm_loadu_si128((const __m128i *)(data + i + 0x10)));
-      x2 = do_one_fold(x2, _mm_loadu_si128((const __m128i *)(data + i + 0x20)));
-      x3 = do_one_fold(x3, _mm_loadu_si128((const __m128i *)(data + i + 0x30)));
-    }
     return i;
   }
 #endif
@@ -782,6 +780,32 @@ static uint32_t hadd(MIVEC v) {
   sum = _mm_hadd_epi32(sum, sum);
   sum = _mm_hadd_epi32(sum, sum);
   return _mm_cvtsi128_si32(sum);
+}
+
+// Fast horizontal reduction for Adler32 accumulators (libdeflate reduce_to_32bits).
+static FORCE_INLINE uint32_t hadd_adler(MIVEC v) {
+#if FPNGE_AVX2
+  __m128i sum = _mm_add_epi32(_mm256_castsi256_si128(v),
+                              _mm256_extracti128_si256(v, 1));
+#else
+  __m128i sum = v;
+#endif
+  sum = _mm_add_epi32(sum, _mm_shuffle_epi32(sum, 0x31));
+  sum = _mm_add_epi32(sum, _mm_shuffle_epi32(sum, 0x02));
+  return static_cast<uint32_t>(_mm_cvtsi128_si32(sum));
+}
+
+// Partial horizontal sum for psadbw+paddd accumulators where odd 32-bit lanes
+// are guaranteed zero (libdeflate reduce_to_32bits / zlib-ng partial_hsum256).
+static FORCE_INLINE uint32_t hadd_s1(MIVEC v) {
+#if FPNGE_AVX2
+  __m128i sum = _mm_add_epi32(_mm256_castsi256_si128(v),
+                              _mm256_extracti128_si256(v, 1));
+#else
+  __m128i sum = v;
+#endif
+  sum = _mm_add_epi32(sum, _mm_shuffle_epi32(sum, 0x02));
+  return static_cast<uint32_t>(_mm_cvtsi128_si32(sum));
 }
 
 template <size_t predictor>
@@ -1563,8 +1587,8 @@ EncodeOneRow(size_t bytes_per_line, const unsigned char *current_row_buf,
         adler_accum_s2, MM(slli_epi32)(adler_s1_sum, SIMD_WIDTH == 32 ? 5 : 4));
     adler_s1_sum = MMSI(setzero)();
 
-    uint32_t ls1 = hadd(adler_accum_s1);
-    uint32_t ls2 = hadd(adler_accum_s2);
+    uint32_t ls1 = hadd_s1(adler_accum_s1);
+    uint32_t ls2 = hadd_adler(adler_accum_s2);
     ls1 %= kAdler32Mod;
     ls2 %= kAdler32Mod;
     s1 = ls1;
@@ -2164,20 +2188,10 @@ static void WriteNoopHuffmanCode(const NoopHuffmanTable &table,
   }
 }
 
-static FORCE_INLINE uint32_t hadd_adler(MIVEC v) {
-#if FPNGE_AVX2
-  __m128i sum = _mm_add_epi32(_mm256_castsi256_si128(v),
-                              _mm256_extracti128_si256(v, 1));
-#else
-  __m128i sum = v;
-#endif
-  __m128i hi = _mm_unpackhi_epi64(sum, sum);
-  sum = _mm_add_epi32(sum, hi);
-  hi = _mm_shuffle_epi32(sum, 0xB1);
-  sum = _mm_add_epi32(sum, hi);
-  return static_cast<uint32_t>(_mm_cvtsi128_si32(sum));
-}
-
+// zlib-ng adler32_avx2 / SSSE3 dual-accumulator pattern: processes 2*VL bytes
+// per iteration with [2*VL..1] weights, two independent vs2 accumulators, a
+// single vs1_sum update per 2*VL shifted once at chunk end, and libdeflate /
+// zlib-ng partial_hsum (hadd_s1) for psadbw-only vs1 lanes.
 static FORCE_INLINE void Adler32RowZeroInit(const unsigned char *__restrict row,
                                             size_t len, uint32_t &r1_out,
                                             uint32_t &r2_out) {
@@ -2186,41 +2200,52 @@ static FORCE_INLINE void Adler32RowZeroInit(const unsigned char *__restrict row,
   const auto vzero = MMSI(setzero)();
   const auto vones = MM(set1_epi16)(1);
 #if FPNGE_AVX2
-  const auto vmuls = _mm256_setr_epi8(
+  const auto dot2v_hi = _mm256_setr_epi8(
+      64, 63, 62, 61, 60, 59, 58, 57, 56, 55, 54, 53, 52, 51, 50, 49,
+      48, 47, 46, 45, 44, 43, 42, 41, 40, 39, 38, 37, 36, 35, 34, 33);
+  const auto dot2v_lo = _mm256_setr_epi8(
       32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17,
       16, 15, 14, 13, 12, 11, 10,  9,  8,  7,  6,  5,  4,  3,  2,  1);
+  constexpr int kShift2VL = 6;
+  constexpr int kShift1VL = 5;
 #else
-  const auto vmuls = _mm_setr_epi8(
-      16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1);
+  const auto dot2v_hi = _mm_setr_epi8(
+      32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17);
+  const auto dot2v_lo = _mm_setr_epi8(
+      16, 15, 14, 13, 12, 11, 10,  9,  8,  7,  6,  5,  4,  3,  2,  1);
+  constexpr int kShift2VL = 5;
+  constexpr int kShift1VL = 4;
 #endif
   size_t i = 0;
   while (i + SIMD_WIDTH <= len) {
     size_t blk_end = std::min(len & ~(size_t(SIMD_WIDTH) - 1), i + 5504);
-    size_t n_blocks = (blk_end - i) / SIMD_WIDTH;
-    auto vs1_sum = INT2VEC(static_cast<uint32_t>(s1 * n_blocks));
-    auto vs1 = vzero;
+    auto vs1 = INT2VEC(s1);
     auto vs2 = INT2VEC(s2);
+    auto vs2_0 = vzero;
+    auto vs1_sum = vzero;
     for (; i + 2 * SIMD_WIDTH <= blk_end; i += 2 * SIMD_WIDTH) {
       auto v0 = MMSI(loadu)((const MIVEC *)(row + i));
       auto v1 = MMSI(loadu)((const MIVEC *)(row + i + SIMD_WIDTH));
+      auto sad0 = MM(sad_epu8)(v0, vzero);
+      auto sad1 = MM(sad_epu8)(v1, vzero);
       vs1_sum = MM(add_epi32)(vs1_sum, vs1);
-      vs1 = MM(add_epi32)(vs1, MM(sad_epu8)(v0, vzero));
-      vs1_sum = MM(add_epi32)(vs1_sum, vs1);
-      vs1 = MM(add_epi32)(vs1, MM(sad_epu8)(v1, vzero));
-      auto bm0 = MM(maddubs_epi16)(v0, vmuls);
-      auto bm1 = MM(maddubs_epi16)(v1, vmuls);
-      // max(bm0 + bm1) = 2 * 255 * (32 + 31) = 32130 <= 32767 (signed int16 safe)
-      vs2 = MM(add_epi32)(vs2, MM(madd_epi16)(MM(add_epi16)(bm0, bm1), vones));
+      vs1 = MM(add_epi32)(vs1, MM(add_epi32)(sad0, sad1));
+      vs2 = MM(add_epi32)(
+          vs2, MM(madd_epi16)(MM(maddubs_epi16)(v0, dot2v_hi), vones));
+      vs2_0 = MM(add_epi32)(
+          vs2_0, MM(madd_epi16)(MM(maddubs_epi16)(v1, dot2v_lo), vones));
     }
-    for (; i < blk_end; i += SIMD_WIDTH) {
+    vs2 = MM(add_epi32)(MM(add_epi32)(vs2, vs2_0),
+                        MM(slli_epi32)(vs1_sum, kShift2VL));
+    if (i < blk_end) {
       auto v = MMSI(loadu)((const MIVEC *)(row + i));
-      vs1_sum = MM(add_epi32)(vs1_sum, vs1);
+      vs2 = MM(add_epi32)(vs2, MM(slli_epi32)(vs1, kShift1VL));
       vs1 = MM(add_epi32)(vs1, MM(sad_epu8)(v, vzero));
-      auto bm = MM(maddubs_epi16)(v, vmuls);
-      vs2 = MM(add_epi32)(vs2, MM(madd_epi16)(bm, vones));
+      vs2 = MM(add_epi32)(
+          vs2, MM(madd_epi16)(MM(maddubs_epi16)(v, dot2v_lo), vones));
+      i += SIMD_WIDTH;
     }
-    vs2 = MM(add_epi32)(vs2, MM(slli_epi32)(vs1_sum, SIMD_WIDTH == 32 ? 5 : 4));
-    s1 = (s1 + hadd_adler(vs1)) % kAdler32Mod;
+    s1 = hadd_s1(vs1) % kAdler32Mod;
     s2 = hadd_adler(vs2) % kAdler32Mod;
   }
   for (; i < len; i++) {
