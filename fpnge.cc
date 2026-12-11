@@ -26,6 +26,133 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+#ifndef FPNGE_NO_THREADS
+#include <atomic>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
+#include <thread>
+#endif
+
+#ifndef FPNGE_NO_THREADS
+namespace {
+std::atomic<size_t> g_fpnge_num_threads{0};
+
+class FpngeThreadPool {
+public:
+  static FpngeThreadPool &Instance() {
+    static FpngeThreadPool pool;
+    return pool;
+  }
+  size_t MaxThreads() const { return max_threads_; }
+
+  void Run(size_t n_tasks, const std::function<void(size_t)> &fn) {
+    if (n_tasks <= 1) {
+      if (n_tasks == 1) fn(0);
+      return;
+    }
+    std::lock_guard<std::mutex> call_lock(call_mtx_);
+    EnsureWorkers(n_tasks - 1);
+    {
+      std::lock_guard<std::mutex> lk(mtx_);
+      cur_fn_ = &fn;
+      active_workers_ = n_tasks - 1;
+      remaining_.store(n_tasks - 1, std::memory_order_release);
+      gen_++;
+    }
+    cv_.notify_all();
+    // Calling thread runs task 0 directly to avoid extra context switch.
+    fn(0);
+    if (remaining_.load(std::memory_order_acquire) != 0) {
+      std::unique_lock<std::mutex> lk(done_mtx_);
+      done_cv_.wait(lk, [&]() {
+        return remaining_.load(std::memory_order_acquire) == 0;
+      });
+    }
+  }
+
+  ~FpngeThreadPool() {
+    {
+      std::lock_guard<std::mutex> lk(mtx_);
+      stop_ = true;
+      gen_++;
+    }
+    cv_.notify_all();
+    for (auto &t : workers_) {
+      if (t.joinable()) t.join();
+    }
+  }
+
+private:
+  FpngeThreadPool() {
+    unsigned hc = std::thread::hardware_concurrency();
+    if (hc == 0) hc = 1;
+    max_threads_ = hc > 16 ? 16 : hc;
+  }
+  void EnsureWorkers(size_t needed) {
+    while (workers_.size() < needed) {
+      size_t id = workers_.size() + 1;
+      workers_.emplace_back([this, id]() { WorkerLoop(id); });
+    }
+  }
+  void WorkerLoop(size_t id) {
+    uint64_t my_gen = 0;
+    for (;;) {
+      const std::function<void(size_t)> *fn = nullptr;
+      bool run_me = false;
+      {
+        std::unique_lock<std::mutex> lk(mtx_);
+        cv_.wait(lk, [&]() { return stop_ || gen_ != my_gen; });
+        if (stop_) return;
+        my_gen = gen_;
+        if (id <= active_workers_) {
+          fn = cur_fn_;
+          run_me = true;
+        }
+      }
+      if (run_me) {
+        (*fn)(id);
+        if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+          std::lock_guard<std::mutex> lk(done_mtx_);
+          done_cv_.notify_one();
+        }
+      }
+    }
+  }
+
+  size_t max_threads_ = 1;
+  std::mutex call_mtx_;
+  std::mutex mtx_;
+  std::condition_variable cv_;
+  std::mutex done_mtx_;
+  std::condition_variable done_cv_;
+  std::vector<std::thread> workers_;
+  const std::function<void(size_t)> *cur_fn_ = nullptr;
+  size_t active_workers_ = 0;
+  std::atomic<size_t> remaining_{0};
+  uint64_t gen_ = 0;
+  bool stop_ = false;
+};
+} // namespace
+
+extern "C" void FPNGESetNumThreads(size_t num_threads) {
+  g_fpnge_num_threads.store(num_threads > 16 ? 16 : num_threads,
+                            std::memory_order_relaxed);
+}
+
+extern "C" size_t FPNGEGetNumThreads(void) {
+  size_t explicit_t = g_fpnge_num_threads.load(std::memory_order_relaxed);
+  if (explicit_t > 0) return explicit_t;
+  if (const char *env = getenv("FPNGE_THREADS")) {
+    int v = atoi(env);
+    if (v >= 1 && v <= 16) return static_cast<size_t>(v);
+  }
+  return FpngeThreadPool::Instance().MaxThreads();
+}
+#else
+extern "C" void FPNGESetNumThreads(size_t) {}
+extern "C" size_t FPNGEGetNumThreads(void) { return 1; }
+#endif
 
 #if defined(_MSC_VER) && !defined(__clang__)
 #define FORCE_INLINE_LAMBDA
@@ -3045,6 +3172,379 @@ static FORCE_INLINE void Adler32RowZeroInit(const unsigned char *__restrict row,
   r2_out = s2 % kAdler32Mod;
 }
 
+#ifndef FPNGE_NO_THREADS
+static void EncodeNoopStrip(size_t bytes_per_channel, size_t num_channels,
+                            const void *data, size_t width, size_t row_stride,
+                            size_t by0, size_t by1, unsigned char *strip_dst,
+                            const struct FPNGEOptions *options, bool is_first,
+                            bool is_last, size_t &out_len, uint32_t &out_s1,
+                            uint32_t &out_s2, uint64_t &out_raw_len,
+                            Crc32 &out_crc, size_t &out_crc_tail_off) {
+  using S = NoopSimd;
+  const size_t bpp = bytes_per_channel * num_channels;
+  const size_t bytes_per_line = bpp * width;
+  const size_t bh = by1 - by0;
+  out_raw_len = static_cast<uint64_t>(bh) * (bytes_per_line + 1);
+  const bool need_swap =
+      ((FPNGEColorChannelOrder)options->channel_order == FPNGE_ORDER_BGR &&
+       num_channels > 2);
+  const bool can_use_up = (bh > 1 && bytes_per_line + 1 <= 32768);
+  const size_t dist_up_val = bytes_per_line + 1;
+  const NoopDistCode dist_left = MakeNoopDist(bpp, 0);
+  const NoopDistCode dist_up =
+      can_use_up ? MakeNoopDist(dist_up_val, 1) : dist_left;
+  const size_t min_up_tail = (dist_up.nbits <= 6) ? 3 : 4;
+
+  std::vector<unsigned char> swap_buf;
+  if (need_swap) {
+    swap_buf.resize(bytes_per_line * 2 + S::kWidth);
+  }
+  auto get_row = [&](size_t y, size_t slot) -> const unsigned char * {
+    const unsigned char *in_row =
+        static_cast<const unsigned char *>(data) + row_stride * y;
+    if (!need_swap) return in_row;
+    unsigned char *dst = swap_buf.data() + slot * bytes_per_line;
+    CopyRow(dst, in_row, num_channels, bytes_per_channel,
+            (FPNGEColorChannelOrder)options->channel_order, width);
+    return dst;
+  };
+  auto count_run_syms = [](size_t run, uint64_t counts[286]) {
+    while (run >= 261) { counts[285]++; run -= 258; }
+    if (run > 258) { counts[284]++; counts[257]++; }
+    else if (run >= 3) {
+      for (size_t j = 28;; j--) {
+        if (run >= kLZ77Base[j]) { counts[257 + j]++; break; }
+        if (j == 0) break;
+      }
+    }
+  };
+
+  uint64_t counts[286];
+  for (size_t i = 0; i < 286; i++) counts[i] = 1;
+  if (bh > 0) {
+    size_t step = std::max<size_t>(1, bh / 32);
+    for (size_t y = by0; y < by1; y += step) {
+      const unsigned char *row = get_row(y, 0);
+      const unsigned char *prev =
+          (y > by0 && can_use_up) ? get_row(y - 1, 1) : nullptr;
+      counts[0]++;
+      size_t up_run = 0, left_run = 0, i = 0;
+      const size_t full_end = bytes_per_line & ~(S::kWidth - 1);
+      for (; i < full_end; i += S::kWidth) {
+        auto v = S::loadu(row + i);
+        uint32_t eq_up = 0;
+        if (prev) {
+          eq_up = S::movemask_epi8(S::cmpeq_epi8(v, S::loadu(prev + i)));
+          if (eq_up == S::kMask) {
+            if (left_run) { count_run_syms(left_run, counts); left_run = 0; }
+            up_run += S::kWidth;
+            continue;
+          }
+        }
+        uint32_t eq_left = 0;
+        if (i >= bpp) {
+          eq_left = S::movemask_epi8(S::cmpeq_epi8(v, S::loadu(row + i - bpp)));
+          if (eq_left == S::kMask) {
+            if (up_run) { count_run_syms(up_run, counts); up_run = 0; }
+            left_run += S::kWidth;
+            continue;
+          }
+        }
+        size_t start = 0;
+        if (up_run) {
+          size_t lead = (eq_up & 1u) ? Ctz32((~eq_up) & S::kMask) : 0;
+          count_run_syms(up_run + lead, counts);
+          up_run = 0;
+          start = lead;
+        } else if (left_run) {
+          size_t lead = (i >= bpp && (eq_left & 1u)) ? Ctz32((~eq_left) & S::kMask) : 0;
+          count_run_syms(left_run + lead, counts);
+          left_run = 0;
+          start = lead;
+        }
+        size_t avail = S::kWidth - start;
+        size_t t_up = prev ? std::min<size_t>(avail, ClzSimd(~eq_up)) : 0;
+        size_t t_left = (i >= bpp) ? std::min<size_t>(avail, ClzSimd(~eq_left)) : 0;
+        size_t lit_end = S::kWidth;
+        if (t_up >= min_up_tail && t_up >= t_left) {
+          lit_end = S::kWidth - t_up; up_run = t_up;
+        } else if (t_left >= 3) {
+          lit_end = S::kWidth - t_left; left_run = t_left;
+        }
+        for (size_t k = start; k < lit_end; k++) counts[row[i + k]]++;
+      }
+      if (up_run) count_run_syms(up_run, counts);
+      if (left_run) count_run_syms(left_run, counts);
+      for (; i < bytes_per_line; i++) counts[row[i]]++;
+    }
+  }
+
+  NoopHuffmanTable table;
+  table.Build(counts);
+
+  uint64_t est_bits = 0, sampled_bytes = 0, match_syms = 0;
+  for (size_t s = 0; s < 256; s++) {
+    uint64_t c = counts[s] - 1;
+    sampled_bytes += c;
+    est_bits += c * table.nbits[s];
+  }
+  for (size_t s = 257; s < 286; s++) match_syms += (counts[s] - 1);
+
+  BitWriter writer;
+  writer.out = strip_dst;
+  unsigned char *chunk_length_pos = writer.out;
+  writer.out += 4;
+  unsigned char *crc_pos = writer.out;
+  writer.Write(32, 0x54414449); // IDAT
+  if (is_first) {
+    writer.Write(8, 0x78);
+    writer.Write(8, 0x01);
+  }
+
+  Crc32 crc;
+  uint32_t s1 = is_first ? 1 : 0;
+  uint32_t s2 = 0;
+
+  if (bh > 0 && sampled_bytes > 0 && match_syms * 64 < sampled_bytes &&
+      est_bits * 100 >= sampled_bytes * 790) {
+    unsigned char *dst = writer.out;
+    uint64_t rem_total = out_raw_len;
+    uint32_t blk_rem = 0;
+    auto start_block = [&]() {
+      uint32_t blen = rem_total > 65535 ? 65535u : static_cast<uint32_t>(rem_total);
+      uint8_t bfinal = (is_last && rem_total <= 65535) ? 1u : 0u;
+      dst[0] = bfinal;
+      dst[1] = static_cast<uint8_t>(blen & 0xFF);
+      dst[2] = static_cast<uint8_t>(blen >> 8);
+      uint16_t nlen = static_cast<uint16_t>(~blen);
+      dst[3] = static_cast<uint8_t>(nlen & 0xFF);
+      dst[4] = static_cast<uint8_t>(nlen >> 8);
+      dst += 5;
+      blk_rem = blen;
+      rem_total -= blen;
+    };
+    auto emit_raw = [&](const unsigned char *p, size_t n) {
+      while (n > 0) {
+        if (blk_rem == 0) start_block();
+        size_t take = n < blk_rem ? n : blk_rem;
+        memcpy(dst, p, take);
+        dst += take; p += take; n -= take;
+        blk_rem -= static_cast<uint32_t>(take);
+      }
+    };
+    const unsigned char zero_byte = 0;
+    for (size_t y = by0; y < by1; y++) {
+      const unsigned char *row = get_row(y, 0);
+      emit_raw(&zero_byte, 1);
+      emit_raw(row, bytes_per_line);
+      uint32_t r1, r2;
+      Adler32RowZeroInit(row, bytes_per_line, r1, r2);
+      s2 = static_cast<uint32_t>(
+          (s2 + static_cast<uint64_t>(bytes_per_line + 1) * s1 + r2) % kAdler32Mod);
+      s1 = (s1 + r1) % kAdler32Mod;
+      if (dst - crc_pos >= 8192) {
+        crc_pos += crc.update(crc_pos, static_cast<size_t>(dst - crc_pos));
+      }
+    }
+    writer.out = dst;
+  } else {
+    writer.Write(3, is_last ? 0b101 : 0b100);
+    WriteNoopHuffmanCode(table, dist_left, dist_up, can_use_up, &writer);
+    unsigned char *__restrict dst = writer.out;
+    uint64_t bitbuf = writer.buffer;
+    size_t bitcnt = writer.bits_in_buffer;
+    {
+      memcpy(dst, &bitbuf, 8);
+      dst += (bitcnt >> 3);
+      bitbuf >>= (bitcnt & ~size_t(7));
+      bitcnt &= 7;
+    }
+    const uint16_t *__restrict code_tbl = table.code;
+    const uint8_t *__restrict nbits_tbl = table.nbits;
+    const uint32_t *__restrict len_bits_tbl = table.len_bits;
+    const uint8_t *__restrict len_nbits_tbl = table.len_nbits;
+    auto flush_bytes = [&]() FORCE_INLINE_LAMBDA {
+      memcpy(dst, &bitbuf, 8);
+      dst += (bitcnt >> 3);
+      bitbuf >>= (bitcnt & ~size_t(7));
+      bitcnt &= 7;
+    };
+    auto emit_lit1 = [&](uint8_t sym) FORCE_INLINE_LAMBDA {
+      bitbuf |= static_cast<uint64_t>(code_tbl[sym]) << bitcnt;
+      bitcnt += nbits_tbl[sym];
+      flush_bytes();
+    };
+    auto emit_lits = [&](const unsigned char *__restrict p,
+                         size_t n) FORCE_INLINE_LAMBDA {
+      size_t k = 0;
+      for (; k + 4 <= n; k += 4) {
+        uint32_t n0 = nbits_tbl[p[k]], n1 = nbits_tbl[p[k + 1]];
+        uint32_t n2 = nbits_tbl[p[k + 2]], n3 = nbits_tbl[p[k + 3]];
+        size_t s0 = bitcnt, s1b = s0 + n0, s2b = s1b + n1, s3b = s2b + n2;
+        bitbuf |= (static_cast<uint64_t>(code_tbl[p[k]]) << s0) |
+                  (static_cast<uint64_t>(code_tbl[p[k + 1]]) << s1b) |
+                  (static_cast<uint64_t>(code_tbl[p[k + 2]]) << s2b) |
+                  (static_cast<uint64_t>(code_tbl[p[k + 3]]) << s3b);
+        bitcnt = s3b + n3;
+        flush_bytes();
+      }
+      for (; k < n; k++) {
+        bitbuf |= static_cast<uint64_t>(code_tbl[p[k]]) << bitcnt;
+        bitcnt += nbits_tbl[p[k]];
+      }
+      flush_bytes();
+    };
+    auto emit_match = [&](size_t len, const NoopDistCode &dc) FORCE_INLINE_LAMBDA {
+      uint64_t m = static_cast<uint64_t>(len_bits_tbl[len]) |
+                   (static_cast<uint64_t>(dc.bits) << len_nbits_tbl[len]);
+      bitbuf |= m << bitcnt;
+      bitcnt += static_cast<size_t>(len_nbits_tbl[len]) + dc.nbits;
+      flush_bytes();
+    };
+    auto flush_run = [&](size_t &run, const NoopDistCode &dc) FORCE_INLINE_LAMBDA {
+      uint64_t m258 = static_cast<uint64_t>(len_bits_tbl[258]) |
+                      (static_cast<uint64_t>(dc.bits) << len_nbits_tbl[258]);
+      size_t n258 = static_cast<size_t>(len_nbits_tbl[258]) + dc.nbits;
+      while (run >= 261) {
+        bitbuf |= m258 << bitcnt;
+        bitcnt += n258;
+        flush_bytes();
+        run -= 258;
+      }
+      if (run > 258) { emit_match(run - 3, dc); emit_match(3, dc); }
+      else if (run >= 3) { emit_match(run, dc); }
+      run = 0;
+    };
+
+    uint32_t prev_r1 = 0, prev_r2 = 0;
+    size_t up_run = 0;
+    const size_t full_end = bytes_per_line & ~(S::kWidth - 1);
+    for (size_t y = by0; y < by1; y++) {
+      const unsigned char *row = get_row(y, y & 1);
+      const unsigned char *prev =
+          (y > by0 && can_use_up)
+              ? (need_swap ? (swap_buf.data() + ((y - 1) & 1) * bytes_per_line)
+                           : (row - row_stride))
+              : nullptr;
+      if (prev && up_run > 0) { up_run += 1; } else { emit_lit1(0); }
+      size_t left_run = 0;
+      bool all_up = (prev != nullptr);
+      size_t i = 0;
+      for (; i < full_end; i += S::kWidth) {
+        if (prev && up_run >= S::kWidth) {
+          while (i + 2 * S::kWidth <= full_end) {
+            auto c0 = S::cmpeq_epi8(S::loadu(row + i), S::loadu(prev + i));
+            auto c1 = S::cmpeq_epi8(S::loadu(row + i + S::kWidth),
+                                    S::loadu(prev + i + S::kWidth));
+            if (S::movemask_epi8(S::bit_and(c0, c1)) == S::kMask) {
+              up_run += 2 * S::kWidth; i += 2 * S::kWidth;
+            } else break;
+          }
+          if (i >= full_end) break;
+        }
+        auto v = S::loadu(row + i);
+        uint32_t eq_up = 0;
+        if (prev) {
+          eq_up = S::movemask_epi8(S::cmpeq_epi8(v, S::loadu(prev + i)));
+          if (eq_up == S::kMask) {
+            if (left_run) flush_run(left_run, dist_left);
+            up_run += S::kWidth;
+            continue;
+          }
+          all_up = false;
+        }
+        uint32_t eq_left = 0;
+        if (i >= bpp) {
+          eq_left = S::movemask_epi8(S::cmpeq_epi8(v, S::loadu(row + i - bpp)));
+          if (eq_left == S::kMask) {
+            if (up_run) flush_run(up_run, dist_up);
+            left_run += S::kWidth;
+            continue;
+          }
+        }
+        size_t start = 0;
+        if (up_run) {
+          size_t lead = (eq_up & 1u) ? Ctz32((~eq_up) & S::kMask) : 0;
+          up_run += lead; flush_run(up_run, dist_up); start = lead;
+        } else if (left_run) {
+          size_t lead = (i >= bpp && (eq_left & 1u)) ? Ctz32((~eq_left) & S::kMask) : 0;
+          left_run += lead; flush_run(left_run, dist_left); start = lead;
+        }
+        constexpr uint32_t kTop3Mask = S::kWidth == 32 ? 0xE0000000u : 0xE000u;
+        size_t avail = S::kWidth - start;
+        size_t t_up = (prev && (eq_up & kTop3Mask) == kTop3Mask)
+                          ? std::min<size_t>(avail, ClzSimd(~eq_up)) : 0;
+        size_t t_left = (i >= bpp && (eq_left & kTop3Mask) == kTop3Mask)
+                            ? std::min<size_t>(avail, ClzSimd(~eq_left)) : 0;
+        size_t lit_end = S::kWidth;
+        if (t_up >= min_up_tail && t_up >= t_left) {
+          lit_end = S::kWidth - t_up; up_run = t_up;
+        } else if (t_left >= 3) {
+          lit_end = S::kWidth - t_left; left_run = t_left;
+        }
+        if (lit_end > start) emit_lits(row + i + start, lit_end - start);
+      }
+      if (i < bytes_per_line) {
+        if (up_run && prev) {
+          while (i < bytes_per_line && row[i] == prev[i]) { up_run++; i++; }
+          if (i < bytes_per_line) { all_up = false; flush_run(up_run, dist_up); }
+        } else if (left_run) {
+          while (i < bytes_per_line && i >= bpp && row[i] == row[i - bpp]) { left_run++; i++; }
+          flush_run(left_run, dist_left);
+        }
+        if (i < bytes_per_line) {
+          if (prev && memcmp(row + i, prev + i, bytes_per_line - i) != 0) all_up = false;
+          emit_lits(row + i, bytes_per_line - i);
+        }
+      }
+      if (left_run) flush_run(left_run, dist_left);
+      uint32_t r1, r2;
+      if (all_up) { r1 = prev_r1; r2 = prev_r2; }
+      else { Adler32RowZeroInit(row, bytes_per_line, r1, r2); prev_r1 = r1; prev_r2 = r2; }
+      s2 = static_cast<uint32_t>(
+          (s2 + static_cast<uint64_t>(bytes_per_line + 1) * s1 + r2) % kAdler32Mod);
+      s1 = (s1 + r1) % kAdler32Mod;
+      if (dst - crc_pos >= 8192) {
+        crc_pos += crc.update(crc_pos, static_cast<size_t>(dst - crc_pos));
+      }
+    }
+    if (up_run) flush_run(up_run, dist_up);
+    bitbuf |= static_cast<uint64_t>(code_tbl[256]) << bitcnt;
+    bitcnt += nbits_tbl[256];
+    flush_bytes();
+    writer.out = dst;
+    writer.buffer = bitbuf;
+    writer.bits_in_buffer = static_cast<uint32_t>(bitcnt);
+    if (!is_last) {
+      writer.Write(3, 0b000); // Z_SYNC_FLUSH empty stored block
+      writer.ZeroPadToByte();
+      writer.Write(32, 0xFFFF0000u);
+    } else {
+      writer.ZeroPadToByte();
+    }
+  }
+
+  out_s1 = s1 % kAdler32Mod;
+  out_s2 = s2 % kAdler32Mod;
+  if (!is_last) {
+    size_t data_len = static_cast<size_t>(writer.out - chunk_length_pos - 8);
+    chunk_length_pos[0] = data_len >> 24;
+    chunk_length_pos[1] = (data_len >> 16) & 0xFF;
+    chunk_length_pos[2] = (data_len >> 8) & 0xFF;
+    chunk_length_pos[3] = data_len & 0xFF;
+    uint32_t fcrc = crc.update_final(crc_pos, static_cast<size_t>(writer.out - crc_pos));
+    AppendBE32(fcrc, &writer);
+    out_len = static_cast<size_t>(writer.out - strip_dst);
+    out_crc_tail_off = 0;
+  } else {
+    crc_pos += crc.update(crc_pos, static_cast<size_t>(writer.out - crc_pos));
+    out_crc = crc;
+    out_crc_tail_off = static_cast<size_t>(crc_pos - strip_dst);
+    out_len = static_cast<size_t>(writer.out - strip_dst);
+  }
+}
+#endif // !FPNGE_NO_THREADS
+
 static size_t EncodeNoopSIMD(size_t bytes_per_channel, size_t num_channels,
                              const void *data, size_t width, size_t row_stride,
                              size_t height, void *output,
@@ -3096,6 +3596,78 @@ static size_t EncodeNoopSIMD(size_t bytes_per_channel, size_t num_channels,
       }
     }
   };
+
+#ifndef FPNGE_NO_THREADS
+  const uint64_t raw_bytes_noop = static_cast<uint64_t>(bytes_per_line) * height;
+  const size_t max_t_noop = FPNGEGetNumThreads();
+  if (max_t_noop > 1 && height >= 64 && raw_bytes_noop >= 256 * 1024 &&
+      options->num_additional_chunks == 0) {
+    size_t T = std::min<size_t>(
+        max_t_noop,
+        std::min<size_t>(height / 32,
+                         static_cast<size_t>(raw_bytes_noop / (128 * 1024))));
+    if (T >= 2) {
+      unsigned char *out_start = static_cast<unsigned char *>(output);
+      BitWriter hdr;
+      hdr.out = out_start;
+      WriteHeader(width, height, bytes_per_channel, num_channels,
+                  options->cicp_colorspace, options->additional_chunks,
+                  options->num_additional_chunks, &hdr);
+      unsigned char *header_end = hdr.out;
+      const size_t slice_row = 2 * bytes_per_line + 1;
+      unsigned char *strip_ptrs[16];
+      size_t strip_lens[16] = {};
+      uint32_t strip_s1[16] = {}, strip_s2[16] = {};
+      uint64_t strip_raw[16] = {};
+      Crc32 strip_crc[16];
+      size_t strip_crc_tail[16] = {};
+      for (size_t t = 0; t < T; t++) {
+        size_t by0 = height * t / T;
+        strip_ptrs[t] = header_end + by0 * slice_row;
+      }
+      FpngeThreadPool::Instance().Run(T, [&](size_t t) {
+        size_t by0 = height * t / T;
+        size_t by1 = height * (t + 1) / T;
+        EncodeNoopStrip(bytes_per_channel, num_channels, data, width, row_stride,
+                        by0, by1, strip_ptrs[t], options, t == 0, t + 1 == T,
+                        strip_lens[t], strip_s1[t], strip_s2[t], strip_raw[t],
+                        strip_crc[t], strip_crc_tail[t]);
+      });
+      uint32_t s1 = strip_s1[0], s2 = strip_s2[0];
+      for (size_t t = 1; t < T; t++) {
+        uint32_t rem = static_cast<uint32_t>(strip_raw[t] % kAdler32Mod);
+        s2 = static_cast<uint32_t>(
+            (s2 + static_cast<uint64_t>(rem) * s1 + strip_s2[t]) % kAdler32Mod);
+        s1 = (s1 + strip_s1[t]) % kAdler32Mod;
+      }
+      unsigned char *last_p = strip_ptrs[T - 1];
+      BitWriter lw;
+      lw.out = last_p + strip_lens[T - 1];
+      AppendBE32((s2 << 16) | s1, &lw);
+      size_t last_data_len = static_cast<size_t>(lw.out - last_p - 8);
+      last_p[0] = last_data_len >> 24;
+      last_p[1] = (last_data_len >> 16) & 0xFF;
+      last_p[2] = (last_data_len >> 8) & 0xFF;
+      last_p[3] = last_data_len & 0xFF;
+      unsigned char *last_cpos = last_p + strip_crc_tail[T - 1];
+      uint32_t fcrc = strip_crc[T - 1].update_final(
+          last_cpos, static_cast<size_t>(lw.out - last_cpos));
+      AppendBE32(fcrc, &lw);
+      strip_lens[T - 1] = static_cast<size_t>(lw.out - last_p);
+      unsigned char *dst = header_end + strip_lens[0];
+      for (size_t t = 1; t < T; t++) {
+        memmove(dst, strip_ptrs[t], strip_lens[t]);
+        dst += strip_lens[t];
+      }
+      BitWriter endw;
+      endw.out = dst;
+      endw.Write(32, 0);
+      endw.Write(32, 0x444e4549);
+      endw.Write(32, 0x826042ae);
+      return static_cast<size_t>(endw.out - out_start);
+    }
+  }
+#endif // !FPNGE_NO_THREADS
 
   // Pass 1: Sample up to 64 evenly-spaced rows to build unrestricted Huffman.
   uint64_t counts[286];
@@ -3590,6 +4162,238 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
     return EncodeNoopSIMD(bytes_per_channel, num_channels, data, width,
                           row_stride, height, output, options);
   }
+
+#ifndef FPNGE_NO_THREADS
+  const uint64_t raw_bytes_mt = static_cast<uint64_t>(bytes_per_line) * height;
+  const size_t max_t = FPNGEGetNumThreads();
+  if (max_t > 1 && height >= 64 && raw_bytes_mt >= 256 * 1024 &&
+      options->num_additional_chunks == 0) {
+    size_t T = std::min<size_t>(
+        max_t,
+        std::min<size_t>(height / 32,
+                         static_cast<size_t>(raw_bytes_mt / (128 * 1024))));
+    if (T >= 2) {
+      const bool can_direct =
+          ((FPNGEColorChannelOrder)options->channel_order == FPNGE_ORDER_RGB ||
+           num_channels <= 2) &&
+          bytes_per_line >= kSimdWidth && row_stride >= kSimdWidth;
+      const size_t bpp = bytes_per_channel * num_channels;
+      const size_t bytes_per_line_buf =
+          (bytes_per_line + 4 * bytes_per_channel + kSimdWidth - 1) / kSimdWidth *
+          kSimdWidth;
+
+      unsigned char *out_start = static_cast<unsigned char *>(output);
+      BitWriter hdr;
+      hdr.out = out_start;
+      WriteHeader(width, height, bytes_per_channel, num_channels,
+                  options->cicp_colorspace, options->additional_chunks,
+                  options->num_additional_chunks, &hdr);
+      unsigned char *header_end = hdr.out;
+      const size_t slice_row = 2 * bytes_per_line + 1;
+
+      unsigned char *strip_ptrs[16];
+      size_t strip_lens[16] = {};
+      uint32_t strip_s1[16] = {}, strip_s2[16] = {};
+      uint64_t strip_raw[16] = {};
+      Crc32 strip_crc[16];
+      size_t strip_crc_tail[16] = {};
+      for (size_t t = 0; t < T; t++) {
+        size_t by0 = height * t / T;
+        strip_ptrs[t] = header_end + by0 * slice_row;
+      }
+
+      FpngeThreadPool::Instance().Run(T, [&](size_t t) {
+        const size_t by0 = height * t / T;
+        const size_t by1 = height * (t + 1) / T;
+        const size_t bh = by1 - by0;
+        const bool is_first = (t == 0);
+        const bool is_last = (t + 1 == T);
+
+        std::vector<unsigned char> buf(bytes_per_line_buf * 2 + kSimdWidth - 1 +
+                                       4 * bytes_per_channel);
+        unsigned char *aligned_buf_ptr = buf.data() + 4 * bytes_per_channel;
+        aligned_buf_ptr +=
+            (intptr_t)aligned_buf_ptr % kSimdWidth
+                ? (kSimdWidth - (intptr_t)aligned_buf_ptr % kSimdWidth)
+                : 0;
+        std::vector<unsigned char> pdata_buf;
+        unsigned char *aligned_pdata_ptr = nullptr;
+        if (options->predictor > 4) {
+          pdata_buf.resize(bytes_per_line_buf + kSimdWidth - 1);
+          aligned_pdata_ptr = pdata_buf.data();
+          aligned_pdata_ptr +=
+              (intptr_t)aligned_pdata_ptr % kSimdWidth
+                  ? (kSimdWidth - (intptr_t)aligned_pdata_ptr % kSimdWidth)
+                  : 0;
+        }
+
+        uint64_t symbol_counts[286] = {};
+        size_t sy0_ref = bh * (127 - options->huffman_sample) / 256;
+        size_t sy1_ref = bh * (129 + options->huffman_sample) / 256;
+        size_t n_sample =
+            (sy1_ref > sy0_ref) ? (sy1_ref - sy0_ref) : (bh > 0 ? 1 : 0);
+        if (n_sample < 4 && bh >= 4) n_sample = 4;
+        size_t step = (bh > n_sample) ? (bh / n_sample) : 1;
+
+        bool touched_buf = false;
+        size_t last_copied_y = ~size_t(0);
+        size_t start_y = (by0 == 0 && height > 2) ? 2 : by0;
+        for (size_t y = start_y, cnt = 0; y < by1 && cnt < n_sample;
+             y += step, cnt++) {
+          const unsigned char *current_row_in =
+              static_cast<const unsigned char *>(data) + row_stride * y;
+          if (can_direct && y >= 2 && y + 1 < height) {
+            const unsigned char *prev_row_in = current_row_in - row_stride;
+            CollectSymbolCounts(bytes_per_line, current_row_in, prev_row_in,
+                                current_row_in - bpp, prev_row_in - bpp,
+                                aligned_pdata_ptr, symbol_counts, options, bpp);
+          } else {
+            if (y > 0 && last_copied_y != y - 1) {
+              unsigned char *prev_buf =
+                  aligned_buf_ptr + ((y - 1) % 2 ? bytes_per_line_buf : 0);
+              CopyRow(prev_buf, current_row_in - row_stride, num_channels,
+                      bytes_per_channel,
+                      (FPNGEColorChannelOrder)options->channel_order, width);
+              touched_buf = true;
+            }
+            unsigned char *current_row_buf =
+                aligned_buf_ptr + (y % 2 ? bytes_per_line_buf : 0);
+            const unsigned char *top_buf =
+                aligned_buf_ptr + ((y + 1) % 2 ? bytes_per_line_buf : 0);
+            const unsigned char *left_buf = current_row_buf - bpp;
+            const unsigned char *topleft_buf = top_buf - bpp;
+            CopyRow(current_row_buf, current_row_in, num_channels,
+                    bytes_per_channel,
+                    (FPNGEColorChannelOrder)options->channel_order, width);
+            last_copied_y = y;
+            touched_buf = true;
+            CollectSymbolCounts(bytes_per_line, current_row_buf, top_buf,
+                                left_buf, topleft_buf, aligned_pdata_ptr,
+                                symbol_counts, options, 0);
+          }
+        }
+        if (touched_buf && by0 == 0) {
+          memset(buf.data(), 0, buf.size());
+        }
+
+        HuffmanTable huffman_table(symbol_counts);
+        unsigned char *sdst = strip_ptrs[t];
+        BitWriter sw;
+        sw.out = sdst;
+        unsigned char *len_pos = sw.out;
+        sw.out += 4;
+        unsigned char *cpos = sw.out;
+        sw.Write(32, 0x54414449); // IDAT
+        if (is_first) {
+          sw.Write(8, 8);
+          sw.Write(8, 29);
+        }
+        sw.Write(3, is_last ? 0b101 : 0b100);
+        WriteHuffmanCode(huffman_table, &sw);
+
+        Crc32 lcrc;
+        uint32_t ls1 = is_first ? 1 : 0;
+        uint32_t ls2 = 0;
+        uint8_t cached_pred = 4;
+        size_t enc_last_copied = ~size_t(0);
+        for (size_t y = by0; y < by1; y++) {
+          const bool reuse_pred = (y > by0) && (((y - by0) % 2) != 0);
+          const unsigned char *current_row_in =
+              static_cast<const unsigned char *>(data) + row_stride * y;
+          if (can_direct && y >= 2 && y + 1 < height) {
+            const unsigned char *prev_row_in = current_row_in - row_stride;
+            EncodeOneRow(bytes_per_line, current_row_in, prev_row_in,
+                         current_row_in - bpp, prev_row_in - bpp,
+                         aligned_pdata_ptr, huffman_table, ls1, ls2, &sw,
+                         options, bpp, cached_pred, reuse_pred);
+          } else {
+            if (y > 0 && enc_last_copied != y - 1) {
+              unsigned char *prev_buf =
+                  aligned_buf_ptr + ((y - 1) % 2 ? bytes_per_line_buf : 0);
+              CopyRow(prev_buf, current_row_in - row_stride, num_channels,
+                      bytes_per_channel,
+                      (FPNGEColorChannelOrder)options->channel_order, width);
+            }
+            unsigned char *current_row_buf =
+                aligned_buf_ptr + (y % 2 ? bytes_per_line_buf : 0);
+            const unsigned char *top_buf =
+                aligned_buf_ptr + ((y + 1) % 2 ? bytes_per_line_buf : 0);
+            const unsigned char *left_buf = current_row_buf - bpp;
+            const unsigned char *topleft_buf = top_buf - bpp;
+            CopyRow(current_row_buf, current_row_in, num_channels,
+                    bytes_per_channel,
+                    (FPNGEColorChannelOrder)options->channel_order, width);
+            enc_last_copied = y;
+            EncodeOneRow(bytes_per_line, current_row_buf, top_buf, left_buf,
+                         topleft_buf, aligned_pdata_ptr, huffman_table, ls1, ls2,
+                         &sw, options, 0, cached_pred, reuse_pred);
+          }
+          if (sw.out - cpos >= 8192) {
+            cpos += lcrc.update(cpos, static_cast<size_t>(sw.out - cpos));
+          }
+        }
+        sw.Write(huffman_table.nbits[256], huffman_table.end_bits);
+        strip_s1[t] = ls1 % kAdler32Mod;
+        strip_s2[t] = ls2 % kAdler32Mod;
+        strip_raw[t] = static_cast<uint64_t>(bh) * (bytes_per_line + 1);
+        if (!is_last) {
+          sw.Write(3, 0b000); // Z_SYNC_FLUSH empty stored block
+          sw.ZeroPadToByte();
+          sw.Write(32, 0xFFFF0000u);
+          size_t data_len = static_cast<size_t>(sw.out - len_pos - 8);
+          len_pos[0] = data_len >> 24;
+          len_pos[1] = (data_len >> 16) & 0xFF;
+          len_pos[2] = (data_len >> 8) & 0xFF;
+          len_pos[3] = data_len & 0xFF;
+          uint32_t fcrc =
+              lcrc.update_final(cpos, static_cast<size_t>(sw.out - cpos));
+          AppendBE32(fcrc, &sw);
+          strip_lens[t] = static_cast<size_t>(sw.out - sdst);
+        } else {
+          sw.ZeroPadToByte();
+          cpos += lcrc.update(cpos, static_cast<size_t>(sw.out - cpos));
+          strip_crc[t] = lcrc;
+          strip_crc_tail[t] = static_cast<size_t>(cpos - sdst);
+          strip_lens[t] = static_cast<size_t>(sw.out - sdst);
+        }
+      });
+
+      uint32_t s1 = strip_s1[0], s2 = strip_s2[0];
+      for (size_t t = 1; t < T; t++) {
+        uint32_t rem = static_cast<uint32_t>(strip_raw[t] % kAdler32Mod);
+        s2 = static_cast<uint32_t>(
+            (s2 + static_cast<uint64_t>(rem) * s1 + strip_s2[t]) % kAdler32Mod);
+        s1 = (s1 + strip_s1[t]) % kAdler32Mod;
+      }
+      unsigned char *last_p = strip_ptrs[T - 1];
+      BitWriter lw;
+      lw.out = last_p + strip_lens[T - 1];
+      AppendBE32((s2 << 16) | s1, &lw);
+      size_t last_data_len = static_cast<size_t>(lw.out - last_p - 8);
+      last_p[0] = last_data_len >> 24;
+      last_p[1] = (last_data_len >> 16) & 0xFF;
+      last_p[2] = (last_data_len >> 8) & 0xFF;
+      last_p[3] = last_data_len & 0xFF;
+      unsigned char *last_cpos = last_p + strip_crc_tail[T - 1];
+      uint32_t fcrc = strip_crc[T - 1].update_final(
+          last_cpos, static_cast<size_t>(lw.out - last_cpos));
+      AppendBE32(fcrc, &lw);
+      strip_lens[T - 1] = static_cast<size_t>(lw.out - last_p);
+
+      unsigned char *dst = header_end + strip_lens[0];
+      for (size_t t = 1; t < T; t++) {
+        memmove(dst, strip_ptrs[t], strip_lens[t]);
+        dst += strip_lens[t];
+      }
+      BitWriter endw;
+      endw.out = dst;
+      endw.Write(32, 0);
+      endw.Write(32, 0x444e4549);
+      endw.Write(32, 0x826042ae);
+      return static_cast<size_t>(endw.out - out_start);
+    }
+  }
+#endif // !FPNGE_NO_THREADS
 
   // allows for padding, and for extra initial space for the "left" pixel for
   // predictors.

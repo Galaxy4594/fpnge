@@ -852,6 +852,7 @@ int print_usage(const char *app) {
   fprintf(stderr, "  -0..%d  compression level (0 = SIMD None/RLE, default %d)\n",
           FPNGE_COMPRESS_LEVEL_BEST, FPNGE_COMPRESS_LEVEL_DEFAULT);
   fprintf(stderr, "  -r<n>  run <n> repetitions and report\n");
+  fprintf(stderr, "  -t<n>  thread count (0 = auto/FPNGE_THREADS, 1 = single-threaded)\n");
   fprintf(stderr, "  -pq    reinterpret input pixels as PQ and add a cICP "
                   "chunk; can be used to make HDR PNGs\n");
   return 1;
@@ -880,6 +881,10 @@ int main(int argc, char **argv) {
       int reps = atoi(argv[arg_p] + 2);
       if (reps < 0) return print_usage(argv[0]);
       num_reps = static_cast<size_t>(reps);
+    } else if (opt == 't') {
+      int threads = atoi(argv[arg_p] + 2);
+      if (threads < 0) return print_usage(argv[0]);
+      FPNGESetNumThreads(static_cast<size_t>(threads));
     } else if (strcmp(argv[arg_p], "-pq") == 0) {
       cicp_colorspace = FPNGE_CICP_PQ;
     } else {
