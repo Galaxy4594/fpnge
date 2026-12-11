@@ -2453,15 +2453,23 @@ EncodeOneRow(size_t bytes_per_line, const unsigned char *current_row_buf,
              const unsigned char *topleft_buf, unsigned char *paeth_data,
              const HuffmanTable &table, uint32_t &s1, uint32_t &s2,
              BitWriter *__restrict writer, const struct FPNGEOptions *options,
-             size_t raw_bpp = 0) {
-  uint8_t predictor =
-      SelectPredictor(bytes_per_line, current_row_buf, top_buf, left_buf,
-                      topleft_buf, paeth_data, table, options, raw_bpp);
+             size_t raw_bpp, uint8_t &cached_pred, bool reuse_pred) {
+  uint8_t predictor;
+  bool have_paeth = false;
+  if (reuse_pred && options->predictor > 4) {
+    predictor = cached_pred;
+  } else {
+    predictor = SelectPredictor(bytes_per_line, current_row_buf, top_buf,
+                                left_buf, topleft_buf, paeth_data, table,
+                                options, raw_bpp);
+    cached_pred = predictor;
+    have_paeth = (options->predictor > 4 && predictor == 4);
+  }
 
   writer->Write(table.first16_nbits[predictor], table.first16_bits[predictor]);
   UpdateAdler32(s1, s2, predictor);
 
-  if (options->predictor > 4 && predictor == 4) {
+  if (have_paeth) {
     // re-use Paeth data
     EncodeRowImpl<0>(bytes_per_line, paeth_data, nullptr, nullptr, nullptr,
                      table, s1, s2, writer, 0);
@@ -3173,6 +3181,100 @@ static size_t EncodeNoopSIMD(size_t bytes_per_channel, size_t num_channels,
   NoopHuffmanTable table;
   table.Build(counts);
 
+  // Auto-fallback to uncompressed stored DEFLATE blocks (BTYPE=00) when Pass-1
+  // sampling indicates incompressible high-entropy data (>= 7.90 bits/byte).
+  uint64_t est_bits = 0;
+  uint64_t sampled_bytes = 0;
+  for (size_t s = 0; s < 256; s++) {
+    uint64_t c = counts[s] - 1;
+    sampled_bytes += c;
+    est_bits += c * table.nbits[s];
+  }
+  uint64_t match_syms = 0;
+  for (size_t s = 257; s < 286; s++) {
+    match_syms += (counts[s] - 1);
+  }
+  if (height > 0 && sampled_bytes > 0 && match_syms * 64 < sampled_bytes &&
+      est_bits * 100 >= sampled_bytes * 790) {
+    unsigned char *out_start = static_cast<unsigned char *>(output);
+    BitWriter writer;
+    writer.out = out_start;
+    WriteHeader(width, height, bytes_per_channel, num_channels,
+                options->cicp_colorspace, options->additional_chunks,
+                options->num_additional_chunks, &writer);
+    unsigned char *chunk_length_pos = writer.out;
+    writer.out += 4;
+    unsigned char *crc_pos = writer.out;
+    writer.Write(32, 0x54414449); // IDAT
+    writer.Write(8, 0x78);
+    writer.Write(8, 0x01);
+
+    unsigned char *dst = writer.out;
+    Crc32 crc;
+    uint32_t s1 = 1, s2 = 0;
+    const uint64_t total_raw =
+        static_cast<uint64_t>(height) * (bytes_per_line + 1);
+    uint64_t rem_total = total_raw;
+    uint32_t blk_rem = 0;
+
+    auto start_block = [&]() {
+      uint32_t blen =
+          rem_total > 65535 ? 65535u : static_cast<uint32_t>(rem_total);
+      uint8_t bfinal = (rem_total <= 65535) ? 1u : 0u;
+      dst[0] = bfinal;
+      dst[1] = static_cast<uint8_t>(blen & 0xFF);
+      dst[2] = static_cast<uint8_t>(blen >> 8);
+      uint16_t nlen = static_cast<uint16_t>(~blen);
+      dst[3] = static_cast<uint8_t>(nlen & 0xFF);
+      dst[4] = static_cast<uint8_t>(nlen >> 8);
+      dst += 5;
+      blk_rem = blen;
+      rem_total -= blen;
+    };
+    auto emit_raw = [&](const unsigned char *p, size_t n) {
+      while (n > 0) {
+        if (blk_rem == 0) start_block();
+        size_t take = n < blk_rem ? n : blk_rem;
+        memcpy(dst, p, take);
+        dst += take;
+        p += take;
+        n -= take;
+        blk_rem -= static_cast<uint32_t>(take);
+      }
+    };
+
+    const unsigned char zero_byte = 0;
+    for (size_t y = 0; y < height; y++) {
+      const unsigned char *row = get_row(y, 0);
+      emit_raw(&zero_byte, 1);
+      emit_raw(row, bytes_per_line);
+      uint32_t r1, r2;
+      Adler32RowZeroInit(row, bytes_per_line, r1, r2);
+      s2 = static_cast<uint32_t>(
+          (s2 + static_cast<uint64_t>(bytes_per_line + 1) * s1 + r2) %
+          kAdler32Mod);
+      s1 = (s1 + r1) % kAdler32Mod;
+      if (dst - crc_pos >= 8192) {
+        crc_pos += crc.update(crc_pos, static_cast<size_t>(dst - crc_pos));
+      }
+    }
+    writer.out = dst;
+    uint32_t adler32 = (s2 << 16) | s1;
+    AppendBE32(adler32, &writer);
+    size_t data_len = static_cast<size_t>(writer.out - chunk_length_pos - 8);
+    chunk_length_pos[0] = data_len >> 24;
+    chunk_length_pos[1] = (data_len >> 16) & 0xFF;
+    chunk_length_pos[2] = (data_len >> 8) & 0xFF;
+    chunk_length_pos[3] = data_len & 0xFF;
+    auto final_crc =
+        crc.update_final(crc_pos, static_cast<size_t>(writer.out - crc_pos));
+    AppendBE32(final_crc, &writer);
+    writer.Write(32, 0);
+    writer.Write(32, 0x444e4549);
+    writer.Write(32, 0x826042ae);
+    return static_cast<size_t>(writer.out - out_start);
+  }
+
   unsigned char *out_start = static_cast<unsigned char *>(output);
   BitWriter writer;
   writer.out = out_start;
@@ -3531,110 +3633,127 @@ extern "C" size_t FPNGEEncode(size_t bytes_per_channel, size_t num_channels,
   writer.Write(8, 8);  // deflate with smallest window
   writer.Write(8, 29); // cfm+flg check value
 
-  uint64_t symbol_counts[286] = {};
-
-  // Sample rows in the center of the image.
-  size_t y0 = height * (127 - options->huffman_sample) / 256;
-  size_t y1 = height * (129 + options->huffman_sample) / 256;
-  if (y1 == 0 && height > 0) { // for 1 pixel high images
-    y1 = 1;
-  }
-
   const bool can_direct =
       ((FPNGEColorChannelOrder)options->channel_order == FPNGE_ORDER_RGB ||
        num_channels <= 2) &&
       bytes_per_line >= kSimdWidth && row_stride >= kSimdWidth;
   const size_t bpp = bytes_per_channel * num_channels;
-  bool touched_buf = false;
-  size_t last_copied_y = ~size_t(0);
 
-  for (size_t y = y0; y < y1; y++) {
-    const unsigned char *current_row_in =
-        static_cast<const unsigned char *>(data) + row_stride * y;
-    if (y == y0 && y != 0) {
-      continue;
-    }
-    if (can_direct && y >= 2 && y + 1 < height) {
-      const unsigned char *prev_row_in = current_row_in - row_stride;
-      CollectSymbolCounts(bytes_per_line, current_row_in, prev_row_in,
-                          current_row_in - bpp, prev_row_in - bpp,
-                          aligned_pdata_ptr, symbol_counts, options, bpp);
-    } else {
-      if (y > 0 && last_copied_y != y - 1) {
-        unsigned char *prev_buf =
-            aligned_buf_ptr + ((y - 1) % 2 ? bytes_per_line_buf : 0);
-        CopyRow(prev_buf, current_row_in - row_stride, num_channels,
-                bytes_per_channel,
-                (FPNGEColorChannelOrder)options->channel_order, width);
-        touched_buf = true;
-      }
-      unsigned char *current_row_buf =
-          aligned_buf_ptr + (y % 2 ? bytes_per_line_buf : 0);
-      const unsigned char *top_buf =
-          aligned_buf_ptr + ((y + 1) % 2 ? bytes_per_line_buf : 0);
-      const unsigned char *left_buf = current_row_buf - bpp;
-      const unsigned char *topleft_buf = top_buf - bpp;
-      CopyRow(current_row_buf, current_row_in, num_channels, bytes_per_channel,
-              (FPNGEColorChannelOrder)options->channel_order, width);
-      last_copied_y = y;
-      touched_buf = true;
-      CollectSymbolCounts(bytes_per_line, current_row_buf, top_buf, left_buf,
-                          topleft_buf, aligned_pdata_ptr, symbol_counts,
-                          options, 0);
-    }
-  }
-
-  if (touched_buf) {
-    memset(buf.data(), 0, buf.size());
-  }
-
-  HuffmanTable huffman_table(symbol_counts);
-
-  // Single block, dynamic huffman
-  writer.Write(3, 0b101);
-  WriteHuffmanCode(huffman_table, &writer);
+  // Adaptive multi-block DEFLATE (1 block per ~2 MiB raw, capped at 8) with
+  // evenly-spaced per-block Huffman sampling and stride-2 predictor reuse.
+  const uint64_t raw_bytes = static_cast<uint64_t>(bytes_per_line) * height;
+  size_t num_blocks = static_cast<size_t>(raw_bytes / (2ULL * 1024 * 1024));
+  if (num_blocks < 1 || height < 256) num_blocks = 1;
+  if (num_blocks > 8) num_blocks = 8;
 
   Crc32 crc;
   uint32_t s1 = 1;
   uint32_t s2 = 0;
-  for (size_t y = 0; y < height; y++) {
-    const unsigned char *current_row_in =
-        static_cast<const unsigned char *>(data) + row_stride * y;
-    if (can_direct && y >= 2 && y + 1 < height) {
-      const unsigned char *prev_row_in = current_row_in - row_stride;
-      EncodeOneRow(bytes_per_line, current_row_in, prev_row_in,
-                   current_row_in - bpp, prev_row_in - bpp, aligned_pdata_ptr,
-                   huffman_table, s1, s2, &writer, options, bpp);
-    } else {
-      if (can_direct && y >= 3 && y + 1 == height) {
-        unsigned char *prev_buf =
-            aligned_buf_ptr + ((y - 1) % 2 ? bytes_per_line_buf : 0);
-        CopyRow(prev_buf, current_row_in - row_stride, num_channels,
+  uint8_t cached_pred = 4;
+
+  for (size_t blk = 0; blk < num_blocks; blk++) {
+    const size_t by0 = height * blk / num_blocks;
+    const size_t by1 = height * (blk + 1) / num_blocks;
+    const size_t bh = by1 - by0;
+    const bool is_last = (blk + 1 == num_blocks);
+
+    uint64_t symbol_counts[286] = {};
+    size_t sy0_ref = bh * (127 - options->huffman_sample) / 256;
+    size_t sy1_ref = bh * (129 + options->huffman_sample) / 256;
+    size_t n_sample =
+        (sy1_ref > sy0_ref) ? (sy1_ref - sy0_ref) : (bh > 0 ? 1 : 0);
+    if (n_sample < 4 && bh >= 4) n_sample = 4;
+    size_t step = (bh > n_sample) ? (bh / n_sample) : 1;
+
+    bool touched_buf = false;
+    size_t last_copied_y = ~size_t(0);
+    size_t start_y = (by0 == 0 && height > 2) ? 2 : by0;
+    for (size_t y = start_y, cnt = 0; y < by1 && cnt < n_sample;
+         y += step, cnt++) {
+      const unsigned char *current_row_in =
+          static_cast<const unsigned char *>(data) + row_stride * y;
+      if (can_direct && y >= 2 && y + 1 < height) {
+        const unsigned char *prev_row_in = current_row_in - row_stride;
+        CollectSymbolCounts(bytes_per_line, current_row_in, prev_row_in,
+                            current_row_in - bpp, prev_row_in - bpp,
+                            aligned_pdata_ptr, symbol_counts, options, bpp);
+      } else {
+        if (y > 0 && last_copied_y != y - 1) {
+          unsigned char *prev_buf =
+              aligned_buf_ptr + ((y - 1) % 2 ? bytes_per_line_buf : 0);
+          CopyRow(prev_buf, current_row_in - row_stride, num_channels,
+                  bytes_per_channel,
+                  (FPNGEColorChannelOrder)options->channel_order, width);
+          touched_buf = true;
+        }
+        unsigned char *current_row_buf =
+            aligned_buf_ptr + (y % 2 ? bytes_per_line_buf : 0);
+        const unsigned char *top_buf =
+            aligned_buf_ptr + ((y + 1) % 2 ? bytes_per_line_buf : 0);
+        const unsigned char *left_buf = current_row_buf - bpp;
+        const unsigned char *topleft_buf = top_buf - bpp;
+        CopyRow(current_row_buf, current_row_in, num_channels,
                 bytes_per_channel,
                 (FPNGEColorChannelOrder)options->channel_order, width);
+        last_copied_y = y;
+        touched_buf = true;
+        CollectSymbolCounts(bytes_per_line, current_row_buf, top_buf, left_buf,
+                            topleft_buf, aligned_pdata_ptr, symbol_counts,
+                            options, 0);
       }
-      unsigned char *current_row_buf =
-          aligned_buf_ptr + (y % 2 ? bytes_per_line_buf : 0);
-      const unsigned char *top_buf =
-          aligned_buf_ptr + ((y + 1) % 2 ? bytes_per_line_buf : 0);
-      const unsigned char *left_buf = current_row_buf - bpp;
-      const unsigned char *topleft_buf = top_buf - bpp;
-
-      CopyRow(current_row_buf, current_row_in, num_channels, bytes_per_channel,
-              (FPNGEColorChannelOrder)options->channel_order, width);
-
-      EncodeOneRow(bytes_per_line, current_row_buf, top_buf, left_buf,
-                   topleft_buf, aligned_pdata_ptr, huffman_table, s1, s2,
-                   &writer, options, 0);
+    }
+    if (touched_buf && by0 == 0) {
+      memset(buf.data(), 0, buf.size());
     }
 
-    if (writer.out - crc_pos >= 8192) {
-      crc_pos += crc.update(crc_pos, writer.out - crc_pos);
+    HuffmanTable huffman_table(symbol_counts);
+    // BFINAL=is_last, BTYPE=10 (dynamic Huffman)
+    writer.Write(3, is_last ? 0b101 : 0b100);
+    WriteHuffmanCode(huffman_table, &writer);
+
+    size_t enc_last_copied = ~size_t(0);
+    for (size_t y = by0; y < by1; y++) {
+      const bool reuse_pred = (y > 0) && ((y % 2) != 0);
+      const unsigned char *current_row_in =
+          static_cast<const unsigned char *>(data) + row_stride * y;
+      if (can_direct && y >= 2 && y + 1 < height) {
+        const unsigned char *prev_row_in = current_row_in - row_stride;
+        EncodeOneRow(bytes_per_line, current_row_in, prev_row_in,
+                     current_row_in - bpp, prev_row_in - bpp, aligned_pdata_ptr,
+                     huffman_table, s1, s2, &writer, options, bpp, cached_pred,
+                     reuse_pred);
+      } else {
+        if (y > 0 && enc_last_copied != y - 1) {
+          unsigned char *prev_buf =
+              aligned_buf_ptr + ((y - 1) % 2 ? bytes_per_line_buf : 0);
+          CopyRow(prev_buf, current_row_in - row_stride, num_channels,
+                  bytes_per_channel,
+                  (FPNGEColorChannelOrder)options->channel_order, width);
+        }
+        unsigned char *current_row_buf =
+            aligned_buf_ptr + (y % 2 ? bytes_per_line_buf : 0);
+        const unsigned char *top_buf =
+            aligned_buf_ptr + ((y + 1) % 2 ? bytes_per_line_buf : 0);
+        const unsigned char *left_buf = current_row_buf - bpp;
+        const unsigned char *topleft_buf = top_buf - bpp;
+
+        CopyRow(current_row_buf, current_row_in, num_channels,
+                bytes_per_channel,
+                (FPNGEColorChannelOrder)options->channel_order, width);
+        enc_last_copied = y;
+
+        EncodeOneRow(bytes_per_line, current_row_buf, top_buf, left_buf,
+                     topleft_buf, aligned_pdata_ptr, huffman_table, s1, s2,
+                     &writer, options, 0, cached_pred, reuse_pred);
+      }
+
+      if (writer.out - crc_pos >= 8192) {
+        crc_pos += crc.update(crc_pos, writer.out - crc_pos);
+      }
     }
+    // EOB for this block
+    writer.Write(huffman_table.nbits[256], huffman_table.end_bits);
   }
-
-  // EOB
-  writer.Write(huffman_table.nbits[256], huffman_table.end_bits);
 
   writer.ZeroPadToByte();
   assert(writer.bits_in_buffer == 0);
