@@ -849,7 +849,7 @@ bool DecodePNG(const unsigned char *buf, size_t len, unsigned *w, unsigned *h,
 
 int print_usage(const char *app) {
   fprintf(stderr, "Usage: %s [options] in.png/ppm/pgm/pam out.png\n", app);
-  fprintf(stderr, "  -1..%d  compression level (default %d)\n",
+  fprintf(stderr, "  -0..%d  compression level (0 = SIMD None/RLE, default %d)\n",
           FPNGE_COMPRESS_LEVEL_BEST, FPNGE_COMPRESS_LEVEL_DEFAULT);
   fprintf(stderr, "  -r<n>  run <n> repetitions and report\n");
   fprintf(stderr, "  -pq    reinterpret input pixels as PQ and add a cICP "
@@ -873,7 +873,7 @@ int main(int argc, char **argv) {
     if (argv[arg_p][0] != '-')
       break;
     char opt = argv[arg_p][1];
-    if (opt >= '1' && opt <= '0' + FPNGE_COMPRESS_LEVEL_BEST &&
+    if (opt >= '0' && opt <= '0' + FPNGE_COMPRESS_LEVEL_BEST &&
         argv[arg_p][2] == '\0') {
       comp_level = opt - '0';
     } else if (opt == 'r') {
@@ -894,7 +894,12 @@ int main(int argc, char **argv) {
   const char *in = argv[arg_p];
   const char *out = argv[arg_p + 1];
   struct FPNGEOptions options;
-  FPNGEFillOptions(&options, comp_level, cicp_colorspace);
+  if (comp_level == 0) {
+    FPNGEFillOptions(&options, 1, cicp_colorspace);
+    options.predictor = FPNGE_PREDICTOR_FIXED_NOOP;
+  } else {
+    FPNGEFillOptions(&options, comp_level, cicp_colorspace);
+  }
 
   MappedFile mapped;
   if (!mapped.open(in)) {
