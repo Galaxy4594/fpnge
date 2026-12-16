@@ -101,6 +101,12 @@ static inline void FPNGEFillOptions(struct FPNGEOptions *options, int level,
   }
 }
 
+// Configure thread count for parallel horizontal-strip encoding:
+// 0 = auto (uses FPNGE_THREADS env var if set, else hardware concurrency),
+// 1 = strictly single-threaded, 2..16 = explicit thread count.
+void FPNGESetNumThreads(size_t num_threads);
+size_t FPNGEGetNumThreads(void);
+
 // bytes_per_channel = 1/2 for 8-bit and 16-bit. num_channels: 1/2/3/4
 // (G/GA/RGB/RGBA). 16-bit inputs default to big-endian (PNG network order)
 // and can be configured via options->byte_order.

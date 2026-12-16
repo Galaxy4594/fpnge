@@ -27,6 +27,146 @@
 #include <string.h>
 #include <type_traits>
 #include <utility>
+#ifndef FPNGE_NO_THREADS
+#include <atomic>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
+#include <thread>
+#include <vector>
+#endif
+
+#ifndef FPNGE_NO_THREADS
+namespace {
+std::atomic<size_t> g_fpnge_num_threads{0};
+
+class FpngeThreadPool {
+public:
+  static FpngeThreadPool &Instance() {
+    static FpngeThreadPool pool;
+    return pool;
+  }
+  size_t MaxThreads() const { return max_threads_; }
+
+  void Run(size_t n_tasks, const std::function<void(size_t)> &fn) {
+    if (n_tasks <= 1) {
+      if (n_tasks == 1) {
+        fn(0);
+      }
+      return;
+    }
+    std::lock_guard<std::mutex> call_lock(call_mtx_);
+    EnsureWorkers(n_tasks - 1);
+    {
+      std::lock_guard<std::mutex> lk(mtx_);
+      cur_fn_ = &fn;
+      active_workers_ = n_tasks - 1;
+      remaining_.store(n_tasks - 1, std::memory_order_release);
+      gen_++;
+    }
+    cv_.notify_all();
+    // Calling thread runs task 0 directly to avoid an extra context switch.
+    fn(0);
+    if (remaining_.load(std::memory_order_acquire) != 0) {
+      std::unique_lock<std::mutex> lk(done_mtx_);
+      done_cv_.wait(lk, [&]() {
+        return remaining_.load(std::memory_order_acquire) == 0;
+      });
+    }
+  }
+
+  ~FpngeThreadPool() {
+    {
+      std::lock_guard<std::mutex> lk(mtx_);
+      stop_ = true;
+      gen_++;
+    }
+    cv_.notify_all();
+    for (auto &t : workers_) {
+      if (t.joinable()) {
+        t.join();
+      }
+    }
+  }
+
+private:
+  FpngeThreadPool() {
+    unsigned hc = std::thread::hardware_concurrency();
+    if (hc == 0) {
+      hc = 1;
+    }
+    max_threads_ = hc > 16 ? 16 : hc;
+  }
+  void EnsureWorkers(size_t needed) {
+    while (workers_.size() < needed) {
+      size_t id = workers_.size() + 1;
+      workers_.emplace_back([this, id]() { WorkerLoop(id); });
+    }
+  }
+  void WorkerLoop(size_t id) {
+    uint64_t my_gen = 0;
+    for (;;) {
+      const std::function<void(size_t)> *fn = nullptr;
+      bool run_me = false;
+      {
+        std::unique_lock<std::mutex> lk(mtx_);
+        cv_.wait(lk, [&]() { return stop_ || gen_ != my_gen; });
+        if (stop_) {
+          return;
+        }
+        my_gen = gen_;
+        if (id <= active_workers_) {
+          fn = cur_fn_;
+          run_me = true;
+        }
+      }
+      if (run_me) {
+        (*fn)(id);
+        if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+          std::lock_guard<std::mutex> lk(done_mtx_);
+          done_cv_.notify_one();
+        }
+      }
+    }
+  }
+
+  size_t max_threads_ = 1;
+  std::mutex call_mtx_;
+  std::mutex mtx_;
+  std::condition_variable cv_;
+  std::mutex done_mtx_;
+  std::condition_variable done_cv_;
+  std::vector<std::thread> workers_;
+  const std::function<void(size_t)> *cur_fn_ = nullptr;
+  size_t active_workers_ = 0;
+  std::atomic<size_t> remaining_{0};
+  uint64_t gen_ = 0;
+  bool stop_ = false;
+};
+} // namespace
+
+extern "C" void FPNGESetNumThreads(size_t num_threads) {
+  g_fpnge_num_threads.store(num_threads > 16 ? 16 : num_threads,
+                            std::memory_order_relaxed);
+}
+
+extern "C" size_t FPNGEGetNumThreads(void) {
+  size_t explicit_t = g_fpnge_num_threads.load(std::memory_order_relaxed);
+  if (explicit_t > 0) {
+    return explicit_t;
+  }
+  if (const char *env = getenv("FPNGE_THREADS")) {
+    int v = atoi(env);
+    if (v >= 1 && v <= 16) {
+      return static_cast<size_t>(v);
+    }
+  }
+  return FpngeThreadPool::Instance().MaxThreads();
+}
+#else
+extern "C" void FPNGESetNumThreads(size_t) {}
+extern "C" size_t FPNGEGetNumThreads(void) { return 1; }
+#endif
 
 #if defined(_MSC_VER) && !defined(__clang__)
 #define FORCE_INLINE_LAMBDA
@@ -3604,6 +3744,329 @@ static NOINLINE size_t FPNGEEncodeWithIsa(
   WriteHeader(width, height, bytes_per_channel, num_channels,
               options->cicp_colorspace, options->additional_chunks,
               options->num_additional_chunks, isa, &writer);
+
+#ifndef FPNGE_NO_THREADS
+  const uint64_t raw_bytes_mt = uint64_t(height) * (1 + bytes_per_line);
+  const size_t max_t = FPNGEGetNumThreads();
+  if (max_t > 1 && options->predictor != FPNGE_PREDICTOR_STORED &&
+      height >= 64 && raw_bytes_mt >= (size_t(256) << 10)) {
+    size_t T = std::min<size_t>(
+        max_t,
+        std::min<size_t>(height / 32,
+                         static_cast<size_t>(raw_bytes_mt / (size_t(128) << 10))));
+    if (T > 16) {
+      T = 16;
+    }
+    if (T >= 2) {
+      const size_t simd_width_mt = isa->simd_width;
+      if (bytes_per_line > max_sz - (simd_width_mt - 1)) {
+        return 0;
+      }
+      size_t bytes_per_line_buf =
+          (bytes_per_line + simd_width_mt - 1) & ~(simd_width_mt - 1);
+      if (bytes_per_line_buf > max_sz / 2) {
+        return 0;
+      }
+
+      unsigned char *header_end = writer.out;
+      const size_t row_bound = 2 * bytes_per_line + 2;
+      const bool zero_copy_mt =
+          !swap_16 &&
+          (options->channel_order == FPNGE_ORDER_RGB || num_channels <= 2) &&
+          bytes_per_line >= simd_width_mt + bpp;
+      alignas(64) static constexpr unsigned char kZeroRowMt[4096] = {};
+      AlignedPtr<unsigned char> shared_zero_row;
+      const unsigned char *zero_top_mt = kZeroRowMt;
+      if (zero_copy_mt && bytes_per_line > sizeof(kZeroRowMt)) {
+        shared_zero_row = AllocAlignedBytes(bytes_per_line);
+        if (!shared_zero_row) {
+          return 0;
+        }
+        memset(shared_zero_row.get(), 0, bytes_per_line);
+        zero_top_mt = shared_zero_row.get();
+      }
+
+      const uint8_t filter_sym_mt =
+          static_cast<unsigned char>(options->predictor) <= 4
+              ? static_cast<uint8_t>(options->predictor)
+              : 4;
+
+      unsigned char *strip_ptrs[16];
+      size_t strip_lens[16] = {};
+      uint32_t strip_s1[16] = {}, strip_s2[16] = {};
+      uint64_t strip_raw[16] = {};
+      bool strip_ok[16] = {};
+      Crc32State last_crc;
+      size_t last_len_off = 0;
+      size_t last_crc_off = 0;
+
+      for (size_t t = 0; t < T; t++) {
+        size_t by0 =
+            static_cast<size_t>((static_cast<uint64_t>(height) * t) / T);
+        size_t off = by0 * row_bound;
+        size_t idat_off = (off / kMaxIdatChunkSize) * 12;
+        strip_ptrs[t] = header_end + off + idat_off + t * 64;
+      }
+
+      FpngeThreadPool::Instance().Run(T, [&](size_t t) {
+        const size_t by0 =
+            static_cast<size_t>((static_cast<uint64_t>(height) * t) / T);
+        const size_t by1 = static_cast<size_t>(
+            (static_cast<uint64_t>(height) * (t + 1)) / T);
+        const size_t bh = by1 - by0;
+        const bool is_first = (t == 0);
+        const bool is_last = (t + 1 == T);
+
+        BitWriter sw;
+        sw.out = strip_ptrs[t];
+        IdatWriter sidat(sw, isa);
+        if (is_first) {
+          sw.Write(8, 8);
+          sw.Write(8, 29);
+        }
+
+        uint32_t ls1 = is_first ? 1 : 0;
+        uint32_t ls2 = 0;
+
+        auto strip_scratch = MakeAligned<EncodeScratch>();
+        if (!strip_scratch) {
+          strip_ok[t] = false;
+          return;
+        }
+
+        AlignedPtr<unsigned char> buf;
+        unsigned char *aligned_buf_ptr = nullptr;
+        if (!zero_copy_mt) {
+          buf = AllocAlignedBytes(bytes_per_line_buf * 2);
+          if (!buf) {
+            strip_ok[t] = false;
+            return;
+          }
+          memset(buf.get(), 0, bytes_per_line_buf * 2);
+          aligned_buf_ptr = buf.get();
+        }
+
+        AlignedPtr<unsigned char> pdata_buf;
+        unsigned char *aligned_pdata_ptr = nullptr;
+        if (options->predictor == FPNGE_PREDICTOR_APPROX) {
+          pdata_buf = AllocAlignedBytes(bytes_per_line_buf);
+          if (!pdata_buf) {
+            strip_ok[t] = false;
+            return;
+          }
+          aligned_pdata_ptr = pdata_buf.get();
+        }
+
+        auto get_row = [&](size_t y, const unsigned char *&cur,
+                           const unsigned char *&top) FORCE_INLINE_LAMBDA {
+          const unsigned char *in =
+              static_cast<const unsigned char *>(data) + row_stride * y;
+          if (zero_copy_mt) {
+            cur = in;
+            top = (y == 0) ? zero_top_mt : (in - row_stride);
+          } else {
+            unsigned char *cur_copy =
+                aligned_buf_ptr + (y % 2 ? bytes_per_line_buf : 0);
+            top = aligned_buf_ptr + ((y + 1) % 2 ? bytes_per_line_buf : 0);
+            isa->copy_row(cur_copy, in, num_channels, bytes_per_channel,
+                          (FPNGEColorChannelOrder)options->channel_order,
+                          swap_16, width);
+            cur = cur_copy;
+          }
+        };
+
+        auto get_row_cached = [&](size_t y, size_t &last_copied,
+                                  const unsigned char *&cur,
+                                  const unsigned char *&top) FORCE_INLINE_LAMBDA {
+          if (!zero_copy_mt) {
+            if (y == 0) {
+              memset(aligned_buf_ptr + bytes_per_line_buf, 0, bytes_per_line);
+            } else if (last_copied != y - 1) {
+              get_row(y - 1, cur, top);
+            }
+          }
+          get_row(y, cur, top);
+          last_copied = y;
+        };
+
+        memset(strip_scratch->symbol_counts, 0,
+               sizeof(strip_scratch->symbol_counts));
+        memset(strip_scratch->striped_counts, 0,
+               sizeof(strip_scratch->striped_counts));
+        auto flush_striped = [&]() {
+          for (size_t s = 0; s < 256; s++) {
+            strip_scratch->symbol_counts[s] +=
+                uint64_t(strip_scratch->striped_counts[0][s]) +
+                strip_scratch->striped_counts[1][s] +
+                strip_scratch->striped_counts[2][s] +
+                strip_scratch->striped_counts[3][s] +
+                strip_scratch->striped_counts[4][s] +
+                strip_scratch->striped_counts[5][s] +
+                strip_scratch->striped_counts[6][s] +
+                strip_scratch->striped_counts[7][s];
+          }
+          memset(strip_scratch->striped_counts, 0,
+                 sizeof(strip_scratch->striped_counts));
+        };
+
+        size_t sy0 = static_cast<size_t>(
+            (static_cast<uint64_t>(bh) * (127 - options->huffman_sample)) /
+            256);
+        size_t sy1 = static_cast<size_t>(
+            (static_cast<uint64_t>(bh) * (129 + options->huffman_sample)) /
+            256);
+        size_t n_sample =
+            std::min(bh, std::max<size_t>(bh >= 4 ? 4 : 1, sy1 - sy0));
+        size_t step = (bh > n_sample && n_sample > 0) ? (bh / n_sample) : 1;
+        size_t sample_last = ~size_t(0), sampled_rows = 0;
+        uint64_t sampled_bytes = 0;
+        for (size_t y = by0 + step / 2; y < by1 && sampled_rows < n_sample;
+             y += step, sampled_rows++) {
+          const unsigned char *cur_buf, *top_buf;
+          get_row_cached(y, sample_last, cur_buf, top_buf);
+          isa->collect_counts(bytes_per_line, cur_buf, top_buf, bpp,
+                              aligned_pdata_ptr, strip_scratch->symbol_counts,
+                              strip_scratch->striped_counts, options);
+          sampled_bytes += bytes_per_line;
+          if (sampled_bytes >= (uint64_t(1) << 30)) {
+            flush_striped();
+            sampled_bytes = 0;
+          }
+        }
+        flush_striped();
+
+        auto emit_strip = [&](const auto &tbl, auto &&encode_row) -> bool {
+          if (ShouldUseStoredBlock(bh, sampled_rows, bytes_per_line,
+                                   strip_scratch->symbol_counts, tbl.nbits,
+                                   filter_sym_mt)) {
+            return EncodeStoredRows(data, width, row_stride, by0, by1,
+                                    num_channels, bytes_per_channel,
+                                    bytes_per_line, options, swap_16, is_last,
+                                    isa, ls1, ls2, sidat);
+          }
+          sw.Write(3, is_last ? 0b101 : 0b100);
+          WriteHuffmanCode(tbl.nbits, &sw);
+
+          size_t enc_last = ~size_t(0);
+          for (size_t y = by0; y < by1; y++) {
+            const unsigned char *cur_buf, *top_buf;
+            get_row_cached(y, enc_last, cur_buf, top_buf);
+            encode_row(cur_buf, top_buf);
+            sidat.Update();
+          }
+
+          sw.Write(tbl.nbits[256], tbl.end_bits);
+          if (!is_last) {
+            // Byte-aligned Z_SYNC_FLUSH empty stored block between strips.
+            sw.Write(3, 0b000);
+            sw.ZeroPadToByte();
+            sw.Write(32, 0xFFFF0000u);
+          } else {
+            sw.ZeroPadToByte();
+          }
+          return true;
+        };
+
+        bool ok = false;
+        if (options->full_huffman) {
+          uint8_t paeth_miss = 0;
+          ok = strip_scratch->full_huff.Init(strip_scratch->symbol_counts,
+                                             strip_scratch->huff_data,
+                                             isa->has_vbmi) &&
+               emit_strip(strip_scratch->full_huff,
+                          [&](const unsigned char *cur,
+                              const unsigned char *top) {
+                            isa->encode_row_full256(
+                                bytes_per_line, cur, top, bpp,
+                                aligned_pdata_ptr, strip_scratch->full_huff,
+                                ls1, ls2, &sw, options, paeth_miss);
+                          });
+        } else {
+          uint8_t paeth_miss = 0;
+          ok = strip_scratch->huff.Init(strip_scratch->symbol_counts,
+                                        strip_scratch->huff_data,
+                                        strip_scratch->dp_buf,
+                                        isa->has_vbmi) &&
+               emit_strip(strip_scratch->huff,
+                          [&](const unsigned char *cur,
+                              const unsigned char *top) {
+                            isa->encode_row(bytes_per_line, cur, top, bpp,
+                                            aligned_pdata_ptr,
+                                            strip_scratch->huff, ls1, ls2, &sw,
+                                            options, paeth_miss);
+                          });
+        }
+        if (!ok) {
+          strip_ok[t] = false;
+          return;
+        }
+
+        strip_s1[t] = ls1 % kAdler32Mod;
+        strip_s2[t] = ls2 % kAdler32Mod;
+        strip_raw[t] = static_cast<uint64_t>(bh) * (bytes_per_line + 1);
+        if (!is_last) {
+          sidat.End();
+          strip_lens[t] = static_cast<size_t>(sw.out - strip_ptrs[t]);
+          strip_ok[t] = sidat.ok;
+        } else {
+          sidat.crc_pos += isa->crc32_update(
+              &sidat.crc, sidat.crc_pos,
+              static_cast<size_t>(sw.out - sidat.crc_pos));
+          last_crc = sidat.crc;
+          last_len_off = static_cast<size_t>(sidat.len_pos - strip_ptrs[t]);
+          last_crc_off = static_cast<size_t>(sidat.crc_pos - strip_ptrs[t]);
+          strip_lens[t] = static_cast<size_t>(sw.out - strip_ptrs[t]);
+          strip_ok[t] = sidat.ok;
+        }
+      });
+
+      for (size_t t = 0; t < T; t++) {
+        if (!strip_ok[t]) {
+          return 0;
+        }
+      }
+
+      uint32_t cs1 = strip_s1[0], cs2 = strip_s2[0];
+      for (size_t t = 1; t < T; t++) {
+        uint32_t rem = static_cast<uint32_t>(strip_raw[t] % kAdler32Mod);
+        cs2 = static_cast<uint32_t>(
+            (cs2 + static_cast<uint64_t>(rem) * cs1 + strip_s2[t]) %
+            kAdler32Mod);
+        cs1 = (cs1 + strip_s1[t]) % kAdler32Mod;
+      }
+
+      unsigned char *last_p = strip_ptrs[T - 1];
+      BitWriter lw;
+      lw.out = last_p + strip_lens[T - 1];
+      AppendBE32((cs2 << 16) | cs1, &lw);
+      unsigned char *last_len_pos = last_p + last_len_off;
+      size_t last_data_len = static_cast<size_t>(lw.out - last_len_pos - 8);
+      if (last_data_len > size_t{0x7FFFFFFFu}) {
+        return 0;
+      }
+      StoreBE32(last_len_pos, static_cast<uint32_t>(last_data_len));
+      unsigned char *last_cpos = last_p + last_crc_off;
+      unsigned char crc_be[4];
+      StoreBE32(crc_be, isa->crc32_final(
+                            &last_crc, last_cpos,
+                            static_cast<size_t>(lw.out - last_cpos)));
+      lw.WriteBytes(reinterpret_cast<const char *>(crc_be), 4);
+      strip_lens[T - 1] = static_cast<size_t>(lw.out - last_p);
+
+      unsigned char *dst = header_end + strip_lens[0];
+      for (size_t t = 1; t < T; t++) {
+        memmove(dst, strip_ptrs[t], strip_lens[t]);
+        dst += strip_lens[t];
+      }
+      static constexpr char kIendMt[12] = {0,   0,   0,   0,   'I', 'E',
+                                           'N', 'D', '\xae', '\x42', '\x60',
+                                           '\x82'};
+      memcpy(dst, kIendMt, sizeof(kIendMt));
+      dst += sizeof(kIendMt);
+      return static_cast<size_t>(dst - out_start);
+    }
+  }
+#endif
 
   IdatWriter idat(writer, isa);
   // Deflate header
