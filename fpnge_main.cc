@@ -852,6 +852,7 @@ int print_usage(const char *app) {
   fprintf(stderr, "  -0..%d  compression level (default %d, 0=uncompressed)\n",
           FPNGE_COMPRESS_LEVEL_BEST, FPNGE_COMPRESS_LEVEL_DEFAULT);
   fprintf(stderr, "  -r<n>  run <n> repetitions and report\n");
+  fprintf(stderr, "  -t<n>  number of threads (0=auto, 1=single-threaded, 2..16)\n");
   fprintf(stderr, "  -pq    reinterpret input pixels as PQ and add a cICP "
                   "chunk; can be used to make HDR PNGs\n");
   return 1;
@@ -893,6 +894,18 @@ int main(int argc, char **argv) {
         return print_usage(app);
       }
       num_reps = static_cast<size_t>(parsed);
+    } else if (opt == 't') {
+      const char *val = argv[arg_p] + 2;
+      if (*val < '0' || *val > '9') {
+        return print_usage(app);
+      }
+      errno = 0;
+      char *end = nullptr;
+      unsigned long long parsed = strtoull(val, &end, 10);
+      if (errno == ERANGE || end == val || *end != '\0' || parsed > 16) {
+        return print_usage(app);
+      }
+      FPNGESetNumThreads(static_cast<size_t>(parsed));
     } else if (strcmp(argv[arg_p], "-pq") == 0) {
       cicp_colorspace = FPNGE_CICP_PQ;
     } else {
