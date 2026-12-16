@@ -155,6 +155,83 @@
 #define FPNGE_ENABLE_DYNAMIC_DISPATCH 0
 #endif
 
+#if ((defined(__clang__) && __clang_major__ >= 11) ||                          \
+     (!defined(__clang__) && defined(__GNUC__) && __GNUC__ >= 11)) &&          \
+    !defined(_MSC_VER) && defined(PLATFORM_AMD64) &&                           \
+    !FPNGE_COMPILE_VPCLMULQDQ && !defined(FPNGE_DISABLE_DYNAMIC_DISPATCH)
+#define FPNGE_HAS_RUNTIME_VPCLMUL256 1
+namespace {
+static NOINLINE bool HasVpclmul256() noexcept {
+  static const bool supported = []() noexcept {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("pclmul") &&
+           __builtin_cpu_supports("vpclmulqdq");
+  }();
+  return supported;
+}
+
+__attribute__((target("avx,avx2,pclmul,vpclmulqdq"))) static NOINLINE size_t
+Crc32UpdateVpclmul256(__m128i &x0, __m128i &x1, __m128i &x2, __m128i &x3,
+                      const unsigned char *__restrict data, size_t len) {
+#define FPNGE_FOLD256(src, d, k)                                               \
+  _mm256_xor_si256(_mm256_xor_si256(_mm256_clmulepi64_epi128((src), (k), 0x01),\
+                                    _mm256_clmulepi64_epi128((src), (k), 0x10)),\
+                   (d))
+  const auto k64 =
+      _mm256_broadcastsi128_si256(_mm_set_epi32(1, 0x54442bd4, 1, 0xc6e41596));
+  __m256i v0 = _mm256_inserti128_si256(_mm256_castsi128_si256(x0), x1, 1);
+  __m256i v1 = _mm256_inserti128_si256(_mm256_castsi128_si256(x2), x3, 1);
+  size_t i = 0;
+  if (len >= 128) {
+    const auto k128 = _mm256_broadcastsi128_si256(
+        _mm_set_epi32(1, 0xe88ef372, 1, 0x4a7fe880));
+    __m256i y0 = v0;
+    __m256i y1 = v1;
+    __m256i y2 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(data));
+    __m256i y3 =
+        _mm256_loadu_si256(reinterpret_cast<const __m256i *>(data + 32));
+    i = 64;
+    for (; i + 128 <= len; i += 128) {
+      y0 = FPNGE_FOLD256(
+          y0, _mm256_loadu_si256(reinterpret_cast<const __m256i *>(data + i)),
+          k128);
+      y1 = FPNGE_FOLD256(
+          y1,
+          _mm256_loadu_si256(reinterpret_cast<const __m256i *>(data + i + 32)),
+          k128);
+      y2 = FPNGE_FOLD256(
+          y2,
+          _mm256_loadu_si256(reinterpret_cast<const __m256i *>(data + i + 64)),
+          k128);
+      y3 = FPNGE_FOLD256(
+          y3,
+          _mm256_loadu_si256(reinterpret_cast<const __m256i *>(data + i + 96)),
+          k128);
+    }
+    v0 = FPNGE_FOLD256(y0, y2, k64);
+    v1 = FPNGE_FOLD256(y1, y3, k64);
+  }
+  for (; i + 64 <= len; i += 64) {
+    v0 = FPNGE_FOLD256(
+        v0, _mm256_loadu_si256(reinterpret_cast<const __m256i *>(data + i)),
+        k64);
+    v1 = FPNGE_FOLD256(
+        v1,
+        _mm256_loadu_si256(reinterpret_cast<const __m256i *>(data + i + 32)),
+        k64);
+  }
+#undef FPNGE_FOLD256
+  x0 = _mm256_castsi256_si128(v0);
+  x1 = _mm256_extracti128_si256(v0, 1);
+  x2 = _mm256_castsi256_si128(v1);
+  x3 = _mm256_extracti128_si256(v1, 1);
+  return i;
+}
+} // namespace
+#else
+#define FPNGE_HAS_RUNTIME_VPCLMUL256 0
+#endif
+
 namespace {
 
 struct AlignedFree {
@@ -914,7 +991,8 @@ struct IsaOps {
                              BitWriter *, const struct FPNGEOptions *);
   void (*copy_row)(unsigned char *, const unsigned char *, size_t, size_t,
                    FPNGEColorChannelOrder, bool, size_t);
-  void (*adler32_span)(uint32_t &, uint32_t &, const unsigned char *, size_t);
+  void (*copy_and_adler32_span)(unsigned char *, const unsigned char *, size_t,
+                                uint32_t &, uint32_t &);
   void (*crc32_init)(Crc32State *);
   size_t (*crc32_update)(Crc32State *, const unsigned char *, size_t);
   uint32_t (*crc32_final)(Crc32State *, const unsigned char *, size_t);
@@ -933,12 +1011,15 @@ namespace base {
 #define FPNGE_AVX512VBMI (FPNGE_COMPILE_AVX512 && FPNGE_COMPILE_AVX512VBMI)
 #define FPNGE_VPCLMULQDQ                                                       \
   (FPNGE_COMPILE_AVX512 && FPNGE_COMPILE_PCLMUL && FPNGE_COMPILE_VPCLMULQDQ)
+#define FPNGE_VPCLMUL256                                                       \
+  (FPNGE_COMPILE_AVX2 && FPNGE_COMPILE_PCLMUL && FPNGE_COMPILE_VPCLMULQDQ)
 #include "fpnge.cc"
 #undef FPNGE_AVX2
 #undef FPNGE_PCLMUL
 #undef FPNGE_AVX512
 #undef FPNGE_AVX512VBMI
 #undef FPNGE_VPCLMULQDQ
+#undef FPNGE_VPCLMUL256
 } // namespace base
 
 #if FPNGE_NEED_AVX2_DISPATCH
@@ -957,12 +1038,14 @@ namespace avx2 {
 #define FPNGE_AVX512 0
 #define FPNGE_AVX512VBMI 0
 #define FPNGE_VPCLMULQDQ 0
+#define FPNGE_VPCLMUL256 0
 #include "fpnge.cc"
 #undef FPNGE_AVX2
 #undef FPNGE_PCLMUL
 #undef FPNGE_AVX512
 #undef FPNGE_AVX512VBMI
 #undef FPNGE_VPCLMULQDQ
+#undef FPNGE_VPCLMUL256
 } // namespace avx2
 #ifdef __clang__
 #pragma clang attribute pop
@@ -995,12 +1078,14 @@ namespace avx512 {
 #define FPNGE_AVX512 1
 #define FPNGE_AVX512VBMI 0
 #define FPNGE_VPCLMULQDQ 0
+#define FPNGE_VPCLMUL256 0
 #include "fpnge.cc"
 #undef FPNGE_AVX2
 #undef FPNGE_PCLMUL
 #undef FPNGE_AVX512
 #undef FPNGE_AVX512VBMI
 #undef FPNGE_VPCLMULQDQ
+#undef FPNGE_VPCLMUL256
 } // namespace avx512
 #ifdef __clang__
 #pragma clang attribute pop
@@ -1033,12 +1118,14 @@ namespace avx512vbmi {
 #define FPNGE_AVX512 1
 #define FPNGE_AVX512VBMI 1
 #define FPNGE_VPCLMULQDQ 1
+#define FPNGE_VPCLMUL256 0
 #include "fpnge.cc"
 #undef FPNGE_AVX2
 #undef FPNGE_PCLMUL
 #undef FPNGE_AVX512
 #undef FPNGE_AVX512VBMI
 #undef FPNGE_VPCLMULQDQ
+#undef FPNGE_VPCLMUL256
 } // namespace avx512vbmi
 #ifdef __clang__
 #pragma clang attribute pop
@@ -1084,6 +1171,8 @@ static NOINLINE const IsaOps *SelectIsaOps() noexcept {
 #define FPNGE_AVX512VBMI (FPNGE_COMPILE_AVX512 && FPNGE_COMPILE_AVX512VBMI)
 #define FPNGE_VPCLMULQDQ                                                       \
   (FPNGE_COMPILE_AVX512 && FPNGE_COMPILE_PCLMUL && FPNGE_COMPILE_VPCLMULQDQ)
+#define FPNGE_VPCLMUL256                                                       \
+  (FPNGE_COMPILE_AVX2 && FPNGE_COMPILE_PCLMUL && FPNGE_COMPILE_VPCLMULQDQ)
 #endif // FPNGE_ENABLE_DYNAMIC_DISPATCH
 
 #endif // !FPNGE_SELF_INCLUDE
@@ -1430,7 +1519,70 @@ public:
     x2 = _mm512_extracti32x4_epi32(v0, 2);
     x3 = _mm512_extracti32x4_epi32(v0, 3);
     return i;
+#elif FPNGE_AVX2 && FPNGE_VPCLMUL256
+    if (len < 64) {
+      return 0;
+    }
+    auto fold256 = [](__m256i src, __m256i d, __m256i k) FORCE_INLINE_LAMBDA {
+      return _mm256_xor_si256(
+          _mm256_xor_si256(_mm256_clmulepi64_epi128(src, k, 0x01),
+                           _mm256_clmulepi64_epi128(src, k, 0x10)),
+          d);
+    };
+    const auto k64 =
+        _mm256_broadcastsi128_si256(_mm_set_epi32(1, 0x54442bd4, 1, 0xc6e41596));
+    __m256i v0 = _mm256_inserti128_si256(_mm256_castsi128_si256(x0), x1, 1);
+    __m256i v1 = _mm256_inserti128_si256(_mm256_castsi128_si256(x2), x3, 1);
+    size_t i = 0;
+    if (len >= 128) {
+      const auto k128 = _mm256_broadcastsi128_si256(
+          _mm_set_epi32(1, 0xe88ef372, 1, 0x4a7fe880));
+      __m256i y0 = v0;
+      __m256i y1 = v1;
+      __m256i y2 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(data));
+      __m256i y3 =
+          _mm256_loadu_si256(reinterpret_cast<const __m256i *>(data + 32));
+      i = 64;
+      for (; i + 128 <= len; i += 128) {
+        y0 = fold256(
+            y0, _mm256_loadu_si256(reinterpret_cast<const __m256i *>(data + i)),
+            k128);
+        y1 = fold256(
+            y1,
+            _mm256_loadu_si256(reinterpret_cast<const __m256i *>(data + i + 32)),
+            k128);
+        y2 = fold256(
+            y2,
+            _mm256_loadu_si256(reinterpret_cast<const __m256i *>(data + i + 64)),
+            k128);
+        y3 = fold256(
+            y3,
+            _mm256_loadu_si256(reinterpret_cast<const __m256i *>(data + i + 96)),
+            k128);
+      }
+      v0 = fold256(y0, y2, k64);
+      v1 = fold256(y1, y3, k64);
+    }
+    for (; i + 64 <= len; i += 64) {
+      v0 = fold256(
+          v0, _mm256_loadu_si256(reinterpret_cast<const __m256i *>(data + i)),
+          k64);
+      v1 = fold256(
+          v1,
+          _mm256_loadu_si256(reinterpret_cast<const __m256i *>(data + i + 32)),
+          k64);
+    }
+    x0 = _mm256_castsi256_si128(v0);
+    x1 = _mm256_extracti128_si256(v0, 1);
+    x2 = _mm256_castsi256_si128(v1);
+    x3 = _mm256_extracti128_si256(v1, 1);
+    return i;
 #else
+#if FPNGE_HAS_RUNTIME_VPCLMUL256
+    if (len >= 128 && HasVpclmul256()) {
+      return Crc32UpdateVpclmul256(x0, x1, x2, x3, data, len);
+    }
+#endif
     size_t i = 0;
     if (len >= 128) {
       const auto k128 = _mm_set_epi32(1, 0xe88ef372, 1, 0x4a7fe880);
@@ -2823,21 +2975,65 @@ static void CopyRow(unsigned char *dst, const unsigned char *src,
   }
 }
 
-static void UpdateAdler32Span(uint32_t &s1, uint32_t &s2,
-                              const unsigned char *p, size_t n) {
-  using S = DefaultSimd;
+static void CopyAndUpdateAdler32Span(unsigned char *__restrict dst,
+                                     const unsigned char *__restrict p,
+                                     size_t n, uint32_t &s1, uint32_t &s2) {
   size_t i = 0;
-  if (n >= S::kWidth) {
+#if FPNGE_AVX2 && !FPNGE_AVX512
+  if (n >= 64) {
+    alignas(32) static constexpr int8_t kW[32] = {
+        32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17,
+        16, 15, 14, 13, 12, 11, 10, 9,  8,  7,  6,  5,  4,  3,  2,  1};
+    const __m256i w = _mm256_load_si256(reinterpret_cast<const __m256i *>(kW));
+    const __m256i vzero = _mm256_setzero_si256();
+    const __m256i vones = _mm256_set1_epi16(1);
+    while (i + 64 <= n) {
+      size_t chunk_end = std::min(n, i + size_t(5504));
+      chunk_end = i + ((chunk_end - i) & ~size_t(63));
+      __m256i vs1 =
+          _mm256_zextsi128_si256(_mm_cvtsi32_si128(static_cast<int>(s1)));
+      __m256i vs2 =
+          _mm256_zextsi128_si256(_mm_cvtsi32_si128(static_cast<int>(s2)));
+      __m256i vs1_sum = vzero;
+      for (; i < chunk_end; i += 64) {
+        __m256i d0 =
+            _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p + i));
+        __m256i d1 =
+            _mm256_loadu_si256(reinterpret_cast<const __m256i *>(p + i + 32));
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst + i), d0);
+        _mm256_storeu_si256(reinterpret_cast<__m256i *>(dst + i + 32), d1);
+        __m256i sad0 = _mm256_sad_epu8(d0, vzero);
+        __m256i sad1 = _mm256_sad_epu8(d1, vzero);
+        vs1_sum = _mm256_add_epi32(
+            vs1_sum, _mm256_add_epi32(_mm256_slli_epi32(vs1, 1), sad0));
+        vs1 = _mm256_add_epi32(vs1, _mm256_add_epi32(sad0, sad1));
+        __m256i bm0 = _mm256_maddubs_epi16(d0, w);
+        __m256i bm1 = _mm256_maddubs_epi16(d1, w);
+        vs2 = _mm256_add_epi32(
+            vs2, _mm256_madd_epi16(_mm256_add_epi16(bm0, bm1), vones));
+      }
+      vs2 = _mm256_add_epi32(vs2, _mm256_slli_epi32(vs1_sum, 5));
+      s1 = hadd<true>(vs1) % kAdler32Mod;
+      s2 = hadd(vs2) % kAdler32Mod;
+    }
+  }
+#endif
+  using S = DefaultSimd;
+  if (n - i >= S::kWidth) {
     SimdAdler32 adler(s1, s2);
     for (; i + S::kWidth <= n; i += S::kWidth) {
-      adler.UpdateVec(S::loadu(p + i), S::kWidth);
+      auto v = S::loadu(p + i);
+      S::storeu(dst + i, v);
+      adler.UpdateVec(v, S::kWidth);
     }
     adler.Flush();
     s1 = adler.s1;
     s2 = adler.s2;
   }
   for (; i < n; i++) {
-    UpdateAdler32(s1, s2, p[i]);
+    uint8_t b = p[i];
+    dst[i] = b;
+    UpdateAdler32(s1, s2, b);
   }
 }
 
@@ -3069,7 +3265,7 @@ static void EncodeOneRowFull256(size_t bytes_per_line,
 static constexpr IsaOps kIsaOps = {
     kSimdWidth,   static_cast<bool>(FPNGE_AVX512VBMI),
     &CollectSymbolCounts, &EncodeOneRow, &EncodeOneRowFull256,
-    &CopyRow,     &UpdateAdler32Span,
+    &CopyRow,     &CopyAndUpdateAdler32Span,
     &Crc32Init,   &Crc32Update,          &Crc32Final,
 };
 
@@ -3206,7 +3402,8 @@ EncodeStoredRows(const void *data, size_t width, size_t row_stride, size_t y0,
         blk_rem = chunk;
       }
       size_t take = std::min(n, blk_rem);
-      idat.writer.WriteBytes(reinterpret_cast<const char *>(p), take);
+      isa->copy_and_adler32_span(idat.writer.out, p, take, s1, s2);
+      idat.writer.out += take;
       p += take;
       n -= take;
       blk_rem -= take;
@@ -3232,10 +3429,15 @@ EncodeStoredRows(const void *data, size_t width, size_t row_stride, size_t y0,
                     width);
       row = row_buf.get();
     }
-    const uint8_t filter = 0;
-    UpdateAdler32(s1, s2, filter);
-    emit(&filter, 1);
-    isa->adler32_span(s1, s2, row, bytes_per_line);
+    if (blk_rem > 0) {
+      *idat.writer.out++ = 0;
+      UpdateAdler32(s1, s2, 0);
+      blk_rem--;
+      stream_rem--;
+    } else {
+      const uint8_t filter = 0;
+      emit(&filter, 1);
+    }
     emit(row, bytes_per_line);
     idat.Update();
   }
