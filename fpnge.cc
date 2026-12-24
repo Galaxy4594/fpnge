@@ -778,6 +778,48 @@ struct EncodeScratch {
   uint32_t dp_buf[HuffmanTable::kDpBufElems];
 };
 
+// Per-thread reusable heap scratch avoids repeated malloc/free overhead (e.g.
+// Windows NT heap segment churn on small images) while keeping stack frames
+// under 2 KiB and bounding cached row buffers to 256 KiB per thread.
+struct ThreadScratch {
+  static constexpr size_t kMaxCachedBuf = size_t{256} << 10;
+  AlignedPtr<EncodeScratch> scratch;
+  AlignedPtr<unsigned char> row_buf;
+  size_t row_cap = 0;
+  AlignedPtr<unsigned char> pdata_buf;
+  size_t pdata_cap = 0;
+
+  EncodeScratch *GetScratch() noexcept {
+    if (!scratch) {
+      scratch = MakeAligned<EncodeScratch>();
+    }
+    return scratch.get();
+  }
+
+  static unsigned char *GetBuf(AlignedPtr<unsigned char> &cached, size_t &cap,
+                               size_t needed,
+                               AlignedPtr<unsigned char> &fallback) noexcept {
+    if (needed <= kMaxCachedBuf) {
+      if (cap < needed) {
+        auto next = AllocAlignedBytes(needed);
+        if (!next) {
+          return nullptr;
+        }
+        cached = std::move(next);
+        cap = needed;
+      }
+      return cached.get();
+    }
+    fallback = AllocAlignedBytes(needed);
+    return fallback.get();
+  }
+};
+
+static ThreadScratch &GetThreadScratch() noexcept {
+  thread_local ThreadScratch ts;
+  return ts;
+}
+
 struct BitWriter {
   FORCE_INLINE void Write(uint32_t count, uint64_t bits) {
     buffer |= bits << bits_in_buffer;
@@ -3601,7 +3643,8 @@ static NOINLINE size_t FPNGEEncodeWithIsa(
     return 0;
   }
 
-  auto scratch = MakeAligned<EncodeScratch>();
+  ThreadScratch &ts = GetThreadScratch();
+  EncodeScratch *scratch = ts.GetScratch();
   if (!scratch) {
     return 0;
   }
@@ -3611,35 +3654,37 @@ static NOINLINE size_t FPNGEEncodeWithIsa(
       (options->channel_order == FPNGE_ORDER_RGB || num_channels <= 2) &&
       bytes_per_line >= simd_width + bpp;
   alignas(64) static constexpr unsigned char kZeroRow[4096] = {};
-  AlignedPtr<unsigned char> buf;
+  AlignedPtr<unsigned char> buf_fallback;
   unsigned char *aligned_buf_ptr = nullptr;
   const unsigned char *zero_top = kZeroRow;
   if (zero_copy) {
     if (bytes_per_line > sizeof(kZeroRow)) {
-      buf = AllocAlignedBytes(bytes_per_line);
-      if (!buf) {
+      unsigned char *zrow = ThreadScratch::GetBuf(ts.row_buf, ts.row_cap,
+                                                  bytes_per_line, buf_fallback);
+      if (!zrow) {
         return 0;
       }
-      memset(buf.get(), 0, bytes_per_line);
-      zero_top = buf.get();
+      memset(zrow, 0, bytes_per_line);
+      zero_top = zrow;
     }
   } else {
-    buf = AllocAlignedBytes(bytes_per_line_buf * 2);
-    if (!buf) {
+    unsigned char *rbuf = ThreadScratch::GetBuf(
+        ts.row_buf, ts.row_cap, bytes_per_line_buf * 2, buf_fallback);
+    if (!rbuf) {
       return 0;
     }
-    memset(buf.get(), 0, bytes_per_line_buf * 2);
-    aligned_buf_ptr = buf.get();
+    memset(rbuf, 0, bytes_per_line_buf * 2);
+    aligned_buf_ptr = rbuf;
   }
 
-  AlignedPtr<unsigned char> pdata_buf;
+  AlignedPtr<unsigned char> pdata_fallback;
   unsigned char *aligned_pdata_ptr = nullptr;
   if (options->predictor == FPNGE_PREDICTOR_APPROX) {
-    pdata_buf = AllocAlignedBytes(bytes_per_line_buf);
-    if (!pdata_buf) {
+    aligned_pdata_ptr = ThreadScratch::GetBuf(
+        ts.pdata_buf, ts.pdata_cap, bytes_per_line_buf, pdata_fallback);
+    if (!aligned_pdata_ptr) {
       return 0;
     }
-    aligned_pdata_ptr = pdata_buf.get();
   }
 
   auto get_row = [&](size_t y, const unsigned char *&cur,
