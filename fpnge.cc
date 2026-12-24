@@ -773,7 +773,7 @@ struct EncodeScratch {
   HuffmanTable huff;
   FullHuffmanTable full_huff;
   uint64_t symbol_counts[286];
-  uint64_t striped_counts[4][256];
+  uint32_t striped_counts[8][256];
   uint64_t huff_data[286];
   uint32_t dp_buf[HuffmanTable::kDpBufElems];
 };
@@ -980,7 +980,7 @@ struct IsaOps {
   size_t simd_width;
   bool has_vbmi;
   void (*collect_counts)(size_t, const unsigned char *, const unsigned char *,
-                         size_t, unsigned char *, uint64_t *, uint64_t (*)[256],
+                         size_t, unsigned char *, uint64_t *, uint32_t (*)[256],
                          const struct FPNGEOptions *);
   void (*encode_row)(size_t, const unsigned char *, const unsigned char *,
                      size_t, unsigned char *, const HuffmanTable &, uint32_t &,
@@ -1941,7 +1941,7 @@ ProcessRow(size_t bytes_per_line, const unsigned char *current_row_buf,
         cb_rle(run);
         run = 0;
       }
-      cb_full(pdata);
+      cb_full(pdata, off);
     } else {
       run = cb_mixed(pdata, nz, run);
     }
@@ -2634,7 +2634,7 @@ EncodeRowImpl(size_t bytes_per_line,
   BitWriter lw = *writer;
   EncodeLuts<> luts(table);
 
-  auto encode_full_cb = [&](const Vec bytes) FORCE_INLINE_LAMBDA {
+  auto encode_full_cb = [&](const Vec bytes, size_t) FORCE_INLINE_LAMBDA {
     EncodeVec<false>(bytes, S::kWidth, luts, lw);
   };
 
@@ -2744,18 +2744,34 @@ CollectSymbolCounts(size_t bytes_per_line, const unsigned char *current_row_buf,
                     const unsigned char *top_buf, size_t bpp,
                     unsigned char *paeth_data,
                     uint64_t *__restrict symbol_counts,
-                    uint64_t (*__restrict striped_counts)[256],
+                    uint32_t (*__restrict striped_counts)[256],
                     const struct FPNGEOptions *options) {
 
   using S = DefaultSimd;
+#if defined(PLATFORM_AMD64)
+  auto count_u64 = [&](uint64_t w) FORCE_INLINE_LAMBDA {
+    striped_counts[0][w & 0xFF] += 1;
+    striped_counts[1][(w >> 8) & 0xFF] += 1;
+    striped_counts[2][(w >> 16) & 0xFF] += 1;
+    striped_counts[3][(w >> 24) & 0xFF] += 1;
+    striped_counts[4][(w >> 32) & 0xFF] += 1;
+    striped_counts[5][(w >> 40) & 0xFF] += 1;
+    striped_counts[6][(w >> 48) & 0xFF] += 1;
+    striped_counts[7][w >> 56] += 1;
+  };
+#endif
   auto count_bytes = [&](const uint8_t *predicted_data,
                          const size_t bytes_in_vec) FORCE_INLINE_LAMBDA {
     size_t k = 0;
-    for (; k + 4 <= bytes_in_vec; k += 4) {
+    for (; k + 8 <= bytes_in_vec; k += 8) {
       striped_counts[0][predicted_data[k]] += 1;
       striped_counts[1][predicted_data[k + 1]] += 1;
       striped_counts[2][predicted_data[k + 2]] += 1;
       striped_counts[3][predicted_data[k + 3]] += 1;
+      striped_counts[4][predicted_data[k + 4]] += 1;
+      striped_counts[5][predicted_data[k + 5]] += 1;
+      striped_counts[6][predicted_data[k + 6]] += 1;
+      striped_counts[7][predicted_data[k + 7]] += 1;
     }
     for (; k < bytes_in_vec; k++) {
       striped_counts[0][predicted_data[k]] += 1;
@@ -2764,6 +2780,13 @@ CollectSymbolCounts(size_t bytes_per_line, const unsigned char *current_row_buf,
 
   auto encode_partial_cb = [&](const __m128i pdata,
                                const size_t bytes_in_vec) FORCE_INLINE_LAMBDA {
+#if defined(PLATFORM_AMD64)
+    if (bytes_in_vec == 16) {
+      count_u64(static_cast<uint64_t>(_mm_cvtsi128_si64(pdata)));
+      count_u64(static_cast<uint64_t>(_mm_extract_epi64(pdata, 1)));
+      return;
+    }
+#endif
     alignas(16) uint8_t predicted_data[16];
     _mm_store_si128(reinterpret_cast<__m128i *>(predicted_data), pdata);
     count_bytes(predicted_data, bytes_in_vec);
@@ -2799,10 +2822,21 @@ CollectSymbolCounts(size_t bytes_per_line, const unsigned char *current_row_buf,
     });
   };
 
-  auto encode_full_cb = [&](const Vec pdata) FORCE_INLINE_LAMBDA {
+  auto encode_full_cb = [&](const Vec pdata, size_t) FORCE_INLINE_LAMBDA {
+#if defined(PLATFORM_AMD64)
+    for (int lane = 0; lane < int(S::kWidth / 16); lane++) {
+      __m128i lo128 = S::extract128(pdata, lane);
+      count_u64(static_cast<uint64_t>(_mm_cvtsi128_si64(lo128)));
+      count_u64(static_cast<uint64_t>(_mm_extract_epi64(lo128, 1)));
+    }
+#else
     alignas(S::kWidth) uint8_t predicted_data[S::kWidth];
     S::store(predicted_data, pdata);
     count_bytes(predicted_data, S::kWidth);
+#endif
+  };
+  auto encode_full_paeth_cb = [&](const Vec, size_t off) FORCE_INLINE_LAMBDA {
+    count_bytes(paeth_data + off, S::kWidth);
   };
 
   if (options->predictor == FPNGE_PREDICTOR_APPROX) {
@@ -2812,8 +2846,9 @@ CollectSymbolCounts(size_t bytes_per_line, const unsigned char *current_row_buf,
         SelectPredictorApprox(bytes_per_line, current_row_buf, top_buf, bpp,
                               paeth_data, kDefaultApproxNBits);
     if (predictor == 4) {
-      ProcessRow<0>(bytes_per_line, paeth_data, nullptr, bpp, encode_full_cb,
-                    encode_partial_cb, adler_chunk_cb, encode_rle_cb);
+      ProcessRow<0>(bytes_per_line, paeth_data, nullptr, bpp,
+                    encode_full_paeth_cb, encode_partial_cb, adler_chunk_cb,
+                    encode_rle_cb);
     } else {
       ProcessRow(predictor, bytes_per_line, current_row_buf, top_buf, bpp,
                  encode_full_cb, encode_partial_cb, adler_chunk_cb,
@@ -3117,8 +3152,23 @@ static NOINLINE void EncodeRowFull256Impl(
     EncodePartialFull256(pdata, n, table, writer);
     lw = *writer;
   };
-  auto full_cb = [&](const Vec pdata) FORCE_INLINE_LAMBDA {
+  auto write_scalar_vec = [&](const Vec pdata, size_t off) FORCE_INLINE_LAMBDA {
+    if (predictor == 0) {
+      // Read directly from L1-hot input/paeth_data to avoid 32 Port-5 vpextrb.
+      WriteScalarChunk(cur + off, S::kWidth, table.nbits, table.bits, lw);
+    } else {
+      alignas(S::kWidth) uint8_t tmp[S::kWidth];
+      S::store(tmp, pdata);
+#if !defined(_MSC_VER) || defined(__clang__)
+      asm volatile("" : "+m"(tmp));
+#endif
+      WriteScalarChunk(tmp, S::kWidth, table.nbits, table.bits, lw);
+    }
+  };
+  auto full_cb = [&](const Vec pdata, size_t off) FORCE_INLINE_LAMBDA {
 #if FPNGE_AVX512VBMI
+    (void)off;
+    (void)write_scalar_vec;
     __mmask64 hi = _mm512_movepi8_mask(pdata);
     __m512i nb = S::mask_mov_epi8(_mm512_permutex2var_epi8(n0, pdata, n1), hi,
                                   _mm512_permutex2var_epi8(n2, pdata, n3));
@@ -3163,9 +3213,7 @@ static NOINLINE void EncodeRowFull256Impl(
         WriteBitsShort<S::kWidth>(nb, blo, S::kWidth, lw);
       }
     } else {
-      alignas(S::kWidth) uint8_t tmp[S::kWidth];
-      S::store(tmp, pdata);
-      WriteScalarChunk(tmp, S::kWidth, table.nbits, table.bits, lw);
+      write_scalar_vec(pdata, off);
     }
 #endif
   };
@@ -3648,6 +3696,17 @@ static NOINLINE size_t FPNGEEncodeWithIsa(
 
     memset(scratch->symbol_counts, 0, sizeof(scratch->symbol_counts));
     memset(scratch->striped_counts, 0, sizeof(scratch->striped_counts));
+    auto flush_striped = [&]() {
+      for (size_t s = 0; s < 256; s++) {
+        scratch->symbol_counts[s] +=
+            uint64_t(scratch->striped_counts[0][s]) +
+            scratch->striped_counts[1][s] + scratch->striped_counts[2][s] +
+            scratch->striped_counts[3][s] + scratch->striped_counts[4][s] +
+            scratch->striped_counts[5][s] + scratch->striped_counts[6][s] +
+            scratch->striped_counts[7][s];
+      }
+      memset(scratch->striped_counts, 0, sizeof(scratch->striped_counts));
+    };
 
     size_t sy0 = static_cast<size_t>(
         (static_cast<uint64_t>(bh) * (127 - options->huffman_sample)) / 256);
@@ -3657,6 +3716,7 @@ static NOINLINE size_t FPNGEEncodeWithIsa(
         std::min(bh, std::max<size_t>(bh >= 4 ? 4 : 1, sy1 - sy0));
     size_t step = (bh > n_sample && n_sample > 0) ? (bh / n_sample) : 1;
     size_t sample_last = ~size_t(0), sampled_rows = 0;
+    uint64_t sampled_bytes = 0;
     for (size_t y = by0 + step / 2; y < by1 && sampled_rows < n_sample;
          y += step, sampled_rows++) {
       const unsigned char *current_row_buf, *top_buf;
@@ -3664,12 +3724,13 @@ static NOINLINE size_t FPNGEEncodeWithIsa(
       isa->collect_counts(bytes_per_line, current_row_buf, top_buf, bpp,
                           aligned_pdata_ptr, scratch->symbol_counts,
                           scratch->striped_counts, options);
+      sampled_bytes += bytes_per_line;
+      if (sampled_bytes >= (uint64_t(1) << 30)) {
+        flush_striped();
+        sampled_bytes = 0;
+      }
     }
-    for (size_t s = 0; s < 256; s++) {
-      scratch->symbol_counts[s] +=
-          scratch->striped_counts[0][s] + scratch->striped_counts[1][s] +
-          scratch->striped_counts[2][s] + scratch->striped_counts[3][s];
-    }
+    flush_striped();
 
     auto emit_block = [&](const auto &tbl, auto &&encode_row) -> bool {
       if (ShouldUseStoredBlock(bh, sampled_rows, bytes_per_line,
